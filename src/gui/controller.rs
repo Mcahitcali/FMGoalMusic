@@ -1,5 +1,5 @@
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -19,6 +19,7 @@ use crate::detection::i18n::{I18nPhrases, Language};
 use crate::ocr::text_extraction;
 use crate::ocr::OcrManager;
 use crate::slug::slugify;
+use crate::stadium_audio::{ensure_stadium_wav_for_window, StadiumProfile, MAX_STADIUM_WINDOW_MS};
 use crate::state::{AppState, MusicEntry, ProcessState};
 use crate::team_matcher::TeamMatcher;
 use crate::teams::{Team, TeamDatabase};
@@ -31,6 +32,13 @@ use xcap::Monitor;
 pub struct MonitorSummary {
     pub index: usize,
     pub label: String,
+}
+
+fn format_time_mmss(ms: u64) -> String {
+    let seconds = ms / 1_000;
+    let minutes = seconds / 60;
+    let secs = seconds % 60;
+    format!("{}:{:02}", minutes, secs)
 }
 
 const DEFAULT_BENCH_FRAMES: usize = 500;
@@ -70,6 +78,52 @@ impl GuiController {
                 detection_cmd_tx: Mutex::new(None),
             }),
         })
+    }
+
+    pub fn set_goal_music_start_offset(&self, index: usize, offset_ms: u64) -> Result<()> {
+        {
+            let mut state = self.inner.state.lock();
+            if index >= state.music_list.len() {
+                return Ok(());
+            }
+            state.sync_goal_music_start_offsets();
+            let clamped = offset_ms.min(MAX_STADIUM_WINDOW_MS);
+            if let Some(slot) = state.goal_music_start_offsets.get_mut(index) {
+                *slot = clamped;
+            }
+            state.status_message = format!(
+                "Track #{} start offset set to {}",
+                index + 1,
+                format_time_mmss(clamped)
+            );
+        }
+
+        self.save_config()
+    }
+
+    pub fn set_ambiance_start_offset_ms(&self, offset_ms: u64) -> Result<()> {
+        {
+            let mut state = self.inner.state.lock();
+            state.ambiance_start_offset_ms = offset_ms.min(MAX_STADIUM_WINDOW_MS);
+            state.status_message = format!(
+                "Ambiance start offset set to {}",
+                format_time_mmss(state.ambiance_start_offset_ms)
+            );
+        }
+        self.save_config()
+    }
+
+    pub fn set_stadium_effect_enabled(&self, enabled: bool) -> Result<()> {
+        {
+            let mut state = self.inner.state.lock();
+            state.stadium_effect_enabled = enabled;
+            state.status_message = if enabled {
+                "Stadium effect enabled".to_string()
+            } else {
+                "Stadium effect disabled".to_string()
+            };
+        }
+        self.save_config()
     }
 
     pub fn state(&self) -> Arc<Mutex<AppState>> {
@@ -227,6 +281,7 @@ impl GuiController {
                 path: final_path,
                 shortcut: None,
             });
+            state.goal_music_start_offsets.push(0);
             state.selected_music_index = Some(state.music_list.len().saturating_sub(1));
             state.status_message = "Music file added".to_string();
         }
@@ -240,6 +295,9 @@ impl GuiController {
             let mut state = self.inner.state.lock();
             if index < state.music_list.len() {
                 state.music_list.remove(index);
+                if index < state.goal_music_start_offsets.len() {
+                    state.goal_music_start_offsets.remove(index);
+                }
                 if state.selected_music_index == Some(index) {
                     state.selected_music_index = None;
                 } else if let Some(sel) = state.selected_music_index {
@@ -511,7 +569,7 @@ impl GuiController {
         self.shutdown_detection_runtime();
 
         let setup = {
-            let state = self.inner.state.lock();
+            let mut state = self.inner.state.lock();
             if state.process_state.is_running() {
                 drop(state);
                 self.set_status("Detection already running");
@@ -524,6 +582,9 @@ impl GuiController {
             state
                 .validate_music_selection()
                 .map_err(|err| anyhow!(err.to_string()))?;
+
+            // Ensure per-track offsets are in sync with the music list
+            state.sync_goal_music_start_offsets();
 
             let playlist_indices = state.goal_playlist_indices();
             if playlist_indices.is_empty() {
@@ -552,15 +613,49 @@ impl GuiController {
                 ambiance_enabled: state.ambiance_enabled,
                 music_length_ms: state.music_length_ms,
                 ambiance_length_ms: state.ambiance_length_ms,
+                stadium_effect_enabled: state.stadium_effect_enabled,
+                goal_music_start_offsets: state.goal_music_start_offsets.clone(),
+                ambiance_start_offset_ms: state.ambiance_start_offset_ms,
                 custom_goal_phrases: state.custom_goal_phrases.clone(),
                 selected_language: state.selected_language,
             }
         };
 
         let mut music_bytes_list: Vec<Arc<Vec<u8>>> = Vec::new();
-        for entry in &setup.playlist_entries {
-            let bytes = match fs::read(&entry.path)
-                .with_context(|| format!("Failed to read audio {}", entry.path.display()))
+        for (pos, entry) in setup.playlist_entries.iter().enumerate() {
+            // Decide which path to load: stadium-processed or raw
+            let mut src_path = entry.path.clone();
+
+            if setup.stadium_effect_enabled {
+                if let Some(&original_idx) = setup.playlist_indices.get(pos) {
+                    let start_offset_ms = setup
+                        .goal_music_start_offsets
+                        .get(original_idx)
+                        .copied()
+                        .unwrap_or(0);
+                    let window_ms = setup.music_length_ms;
+
+                    match ensure_stadium_wav_for_window(
+                        &entry.path,
+                        start_offset_ms,
+                        window_ms,
+                        StadiumProfile::GoalMusic,
+                    ) {
+                        Ok(processed_path) => {
+                            src_path = processed_path;
+                        }
+                        Err(err) => {
+                            warn!(
+                                "Stadium processing failed for '{}': {err}. Falling back to raw audio.",
+                                entry.path.display()
+                            );
+                        }
+                    }
+                }
+            }
+
+            let bytes = match fs::read(&src_path)
+                .with_context(|| format!("Failed to read audio {}", src_path.display()))
             {
                 Ok(bytes) => bytes,
                 Err(err) => {
@@ -572,8 +667,31 @@ impl GuiController {
         }
 
         let ambiance_bytes = if setup.ambiance_enabled {
-            if let Some(ref path) = setup.ambiance_path {
-                match fs::read(path).with_context(|| format!("Failed to read ambiance {}", path)) {
+            if let Some(ref path_str) = setup.ambiance_path {
+                let mut src_path = PathBuf::from(path_str);
+
+                if setup.stadium_effect_enabled {
+                    match ensure_stadium_wav_for_window(
+                        Path::new(path_str),
+                        setup.ambiance_start_offset_ms,
+                        setup.ambiance_length_ms,
+                        StadiumProfile::Ambiance,
+                    ) {
+                        Ok(processed_path) => {
+                            src_path = processed_path;
+                        }
+                        Err(err) => {
+                            warn!(
+                                "Stadium processing failed for ambiance '{}': {err}. Falling back to raw audio.",
+                                path_str
+                            );
+                        }
+                    }
+                }
+
+                match fs::read(&src_path)
+                    .with_context(|| format!("Failed to read ambiance {}", src_path.display()))
+                {
                     Ok(bytes) => Some(Arc::new(bytes)),
                     Err(err) => {
                         self.mark_start_failure(format!("{err:#}"));
@@ -919,12 +1037,15 @@ impl GuiController {
                 .collect(),
             selected_music_index: state.selected_music_index,
             goal_music_indices: state.goal_music_indices.clone(),
+            goal_music_start_offsets: state.goal_music_start_offsets.clone(),
             goal_ambiance_path: state.goal_ambiance_path.clone(),
             ambiance_enabled: state.ambiance_enabled,
             music_volume: state.music_volume,
             ambiance_volume: state.ambiance_volume,
             music_length_ms: state.music_length_ms,
             ambiance_length_ms: state.ambiance_length_ms,
+            stadium_effect_enabled: state.stadium_effect_enabled,
+            ambiance_start_offset_ms: state.ambiance_start_offset_ms,
             selected_team: state.selected_team.clone(),
             auto_check_updates: state.auto_check_updates,
             skipped_version: state.skipped_version.clone(),
@@ -958,18 +1079,22 @@ fn apply_config(state: &Arc<Mutex<AppState>>, config: &Config) {
     st.selected_music_index = config.selected_music_index;
     st.goal_music_indices = config.goal_music_indices.clone();
     st.last_played_music_index = None;
+    st.goal_music_start_offsets = config.goal_music_start_offsets.clone();
     st.goal_ambiance_path = config.goal_ambiance_path.clone();
     st.ambiance_enabled = config.ambiance_enabled;
     st.music_volume = config.music_volume;
     st.ambiance_volume = config.ambiance_volume;
     st.music_length_ms = config.music_length_ms;
     st.ambiance_length_ms = config.ambiance_length_ms;
+    st.stadium_effect_enabled = config.stadium_effect_enabled;
+    st.ambiance_start_offset_ms = config.ambiance_start_offset_ms;
     st.selected_team = config.selected_team.clone();
     st.auto_check_updates = config.auto_check_updates;
     st.skipped_version = config.skipped_version.clone();
     st.selected_monitor_index = config.selected_monitor_index;
     st.selected_language = config.selected_language;
     st.custom_goal_phrases = config.custom_goal_phrases.clone();
+    st.sync_goal_music_start_offsets();
     st.status_message = "Ready".to_string();
     st.process_state = ProcessState::Stopped;
     st.preview_image_path = None;
@@ -990,6 +1115,9 @@ struct DetectionSetup {
     ambiance_enabled: bool,
     music_length_ms: u64,
     ambiance_length_ms: u64,
+    stadium_effect_enabled: bool,
+    goal_music_start_offsets: Vec<u64>,
+    ambiance_start_offset_ms: u64,
     custom_goal_phrases: Vec<String>,
     selected_language: Language,
 }
@@ -1057,6 +1185,9 @@ fn run_detection_loop(
         ambiance_enabled,
         music_length_ms,
         ambiance_length_ms,
+        stadium_effect_enabled: _,
+        goal_music_start_offsets: _,
+        ambiance_start_offset_ms: _,
         custom_goal_phrases,
         selected_language,
     } = setup;

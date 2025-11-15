@@ -18,6 +18,7 @@ mod gui;
 mod messaging;
 mod ocr;
 mod slug;
+mod stadium_audio;
 mod state;
 mod team_matcher;
 mod teams;

@@ -4,12 +4,13 @@ use std::{
     sync::Arc,
 };
 
+use dirs::config_dir;
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    div, img, px, AnyElement, AppContext, Bounds, ClickEvent, Context, CursorStyle, Element,
-    Entity, FocusHandle, Focusable, Image as GpuiImage, ImageFormat, InteractiveElement,
-    IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit,
-    ParentElement, Pixels, Point, Render, SharedString, Styled, StyledImage, Subscription, Window,
+    div, img, px, AnyElement, AppContext, Bounds, ClickEvent, Context, CursorStyle, Entity,
+    FocusHandle, Focusable, Image as GpuiImage, ImageFormat, InteractiveElement, IntoElement,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, ParentElement, Pixels,
+    Point, Render, SharedString, Styled, StyledImage, Subscription, Window,
 };
 use gpui_component::{
     button::{Button, ButtonVariants},
@@ -26,6 +27,7 @@ use super::controller::{GuiController, RegionCapture};
 use super::hotkeys::{ActionId, HotkeyConfig};
 use super::state::AppTab;
 use crate::audio::AudioManager;
+use crate::stadium_audio::{ensure_stadium_wav_for_window, StadiumProfile, MAX_STADIUM_WINDOW_MS};
 use crate::state::{MusicEntry, ProcessState};
 
 struct PreviewSound {
@@ -308,10 +310,63 @@ impl MainView {
         Ok(())
     }
 
-    pub fn new(window: &mut Window, cx: &mut Context<Self>, controller: GuiController) -> Self {
-        let focus_handle = cx.focus_handle();
-        let status_text: SharedString = controller.status_message().into();
+    fn render_png_icon(&self, path_str: &str, size: f32, fallback_emoji: &str) -> AnyElement {
+        let path = PathBuf::from(path_str);
+        if path.exists() {
+            img(path)
+                .object_fit(ObjectFit::Contain)
+                .w(px(size))
+                .h(px(size))
+                .into_any_element()
+        } else {
+            div()
+                .w(px(size))
+                .h(px(size))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(fallback_emoji.to_string())
+                .into_any_element()
+        }
+    }
 
+    fn render_team_logo(
+        &self,
+        team_key: &str,
+        league: &str,
+        size: f32,
+        _cx: &mut Context<Self>,
+    ) -> AnyElement {
+        if let Some(base) = config_dir() {
+            let logo_path = base
+                .join("FMGoalMusic")
+                .join("teams")
+                .join(league)
+                .join(format!("{}.png", team_key));
+
+            if logo_path.exists() {
+                return img(logo_path)
+                    .object_fit(ObjectFit::Contain)
+                    .w(px(size))
+                    .h(px(size))
+                    .into_any_element();
+            }
+        }
+
+        div()
+            .w(px(size))
+            .h(px(size))
+            .rounded_full()
+            .bg(gpui::rgb(0x111827))
+            .flex()
+            .items_center()
+            .justify_center()
+            .child("⚽")
+            .into_any_element()
+    }
+
+    pub fn new(window: &mut Window, cx: &mut Context<Self>, controller: GuiController) -> Self {
+        // Initial state snapshot from controller
         let (
             music_volume,
             ambiance_volume,
@@ -335,6 +390,11 @@ impl MainView {
                 guard.selected_monitor_index,
             )
         };
+
+        // Focus handle for keyboard shortcuts / focus tracking
+        let focus_handle = cx.focus_handle();
+        // Seed status text from current controller status
+        let status_text: SharedString = controller.status_message().into();
 
         let music_volume_slider = cx.new(|_| {
             SliderState::new()
@@ -393,7 +453,6 @@ impl MainView {
         // Custom phrase input
         let custom_phrase_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("Add custom goal phrase"));
-
         let active_league = selected_team.as_ref().map(|team| team.league.clone());
 
         let team_name_input = cx.new(|cx| {
@@ -792,7 +851,12 @@ impl MainView {
     }
 
     /// Increase music volume
-    fn increase_volume(&mut self, _: &IncreaseVolume, window: &mut Window, cx: &mut Context<Self>) {
+    fn increase_volume(
+        &mut self,
+        _: &IncreaseVolume,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let current_volume = self.controller.state().lock().music_volume;
         let new_volume = (current_volume + 0.05).min(1.0);
         if let Err(err) = self.controller.set_music_volume(new_volume) {
@@ -934,7 +998,7 @@ impl MainView {
                         Button::new("dash-open-team-selection")
                             .primary()
                             .label("Configure")
-                            .on_click(cx.listener(|this, _event: &ClickEvent, window, cx| {
+                            .on_click(cx.listener(|this, _event: &ClickEvent, _window, _cx| {
                                 this.active_tab = AppTab::TeamSelection;
                             })),
                     ),
@@ -1073,7 +1137,7 @@ impl MainView {
                         Button::new("dash-open-library-1")
                             .ghost()
                             .label("Browse Library →")
-                            .on_click(cx.listener(|this, _event: &ClickEvent, window, cx| {
+                            .on_click(cx.listener(|this, _event: &ClickEvent, _window, _cx| {
                                 this.active_tab = AppTab::Library;
                             })),
                     ),
@@ -1142,7 +1206,7 @@ impl MainView {
                         Button::new("dash-open-library-2")
                             .ghost()
                             .label("Browse Library →")
-                            .on_click(cx.listener(|this, _event: &ClickEvent, window, cx| {
+                            .on_click(cx.listener(|this, _event: &ClickEvent, _window, _cx| {
                                 this.active_tab = AppTab::Library;
                             })),
                     ),
@@ -1234,485 +1298,18 @@ impl MainView {
         }
     }
 
-    fn render_png_icon(&self, file: &str, size: f32, alt: &str) -> AnyElement {
-        if let Some(image) = self.get_embedded_png(file) {
-            img(image)
-                .object_fit(ObjectFit::Contain)
-                .w(px(size))
-                .h(px(size))
-                .into_any_element()
-        } else if std::path::Path::new(file).exists() {
-            img(file)
-                .object_fit(ObjectFit::Contain)
-                .w(px(size))
-                .h(px(size))
-                .into_any_element()
-        } else {
-            div().text_xl().child(alt.to_string()).into_any_element()
-        }
-    }
-
-    fn render_team_logo(
-        &self,
-        team_key: &str,
-        league: &str,
-        size: f32,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        // Try to load logo from user config directory
-        let logo_path = if let Some(base) = dirs::config_dir() {
-            base.join("FMGoalMusic")
-                .join("teams")
-                .join(league)
-                .join(format!("{}.png", team_key))
-        } else {
-            std::path::PathBuf::new()
-        };
-
-        tracing::debug!(
-            "[logo] Attempting to load logo for team: {} (league: {})",
-            team_key,
-            league
-        );
-        tracing::debug!("[logo] Logo path: {}", logo_path.display());
-        tracing::debug!("[logo] Logo exists: {}", logo_path.exists());
-
-        if logo_path.exists() {
-            let path_str = logo_path.to_string_lossy().to_string();
-            tracing::info!("[logo] Successfully loading logo from: {}", path_str);
-
-            // Read the image file and load it as GPUI image
-            if let Ok(image_data) = std::fs::read(&logo_path) {
-                let gpui_image = GpuiImage::from_bytes(ImageFormat::Png, image_data);
-                img(Arc::new(gpui_image))
-                    .object_fit(ObjectFit::Contain)
-                    .w(px(size))
-                    .h(px(size))
-                    .into_any_element()
-            } else {
-                tracing::error!("[logo] Failed to read logo file: {}", path_str);
-                // Fallback to initial
-                let initial = team_key
-                    .chars()
-                    .find(|c| c.is_alphabetic())
-                    .map(|c| c.to_string())
-                    .unwrap_or_else(|| "?".to_string());
-
-                div()
-                    .w(px(size))
-                    .h(px(size))
-                    .bg(cx.theme().muted)
-                    .rounded_full()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(div().text_2xl().child(initial))
-                    .into_any_element()
-            }
-        } else {
-            tracing::warn!("[logo] Logo not found for {} in {}", team_key, league);
-            // Fallback: show first letter of team key in a circle
-            let initial = team_key
-                .chars()
-                .find(|c| c.is_alphabetic())
-                .map(|c| c.to_string())
-                .unwrap_or_else(|| "?".to_string());
-
-            div()
-                .w(px(size))
-                .h(px(size))
-                .bg(cx.theme().muted)
-                .rounded_full()
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(div().text_2xl().child(initial))
-                .into_any_element()
-        }
-    }
-
-    fn render_team_card(
-        &self,
-        cx: &mut Context<Self>,
-        team_key: &str,
-        team_name: &str,
-        is_selected: bool,
-        idx: usize,
-        league: &str,
-    ) -> impl IntoElement {
-        let handle_click = cx.listener({
-            let key = team_key.to_string();
-            let league = league.to_string();
-            move |this, event: &MouseDownEvent, _window, cx| {
-                // Toggle selection: if already selected, deselect; otherwise select
-                if is_selected {
-                    if let Err(err) = this.controller.clear_team_selection() {
-                        this.status_text = format!("{err:#}").into();
-                    }
-                } else {
-                    if let Err(err) = this.controller.select_team(&league, &key) {
-                        this.status_text = format!("{err:#}").into();
-                    }
-                }
-                this.refresh_status();
-                cx.notify();
-            }
-        });
-
-        div()
-            .border_1()
-            .border_color(if is_selected {
-                cx.theme().accent
-            } else {
-                cx.theme().border
-            })
-            .rounded_lg()
-            .p_3()
-            .flex()
-            .flex_col()
-            .items_center()
-            .gap_2()
-            .cursor_pointer()
-            .on_mouse_down(MouseButton::Left, handle_click)
-            .child(
-                self.render_team_logo(team_key, league, 64.0, cx), // 64x64px logo
-            )
-            .child(
-                div()
-                    .text_sm()
-                    .font_weight(gpui::FontWeight::MEDIUM)
-                    .text_color(cx.theme().foreground)
-                    .child(team_name.to_string()),
-            )
-            .when(is_selected, |this| {
-                this.child(
-                    div()
-                        .w(px(6.0))
-                        .h(px(6.0))
-                        .rounded_full()
-                        .bg(cx.theme().accent)
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .child(div().text_xs().text_color(gpui::white()).child("✓")),
-                )
-            })
-    }
-
-    fn render_league_sidebar(
-        &mut self,
-        cx: &mut Context<Self>,
-        leagues: &[String],
-        active_league: Option<String>,
-    ) -> impl IntoElement {
-        div()
-            .w(px(200.0))
-            .h_full()
-            .border_r_1()
-            .border_color(cx.theme().border)
-            .bg(cx.theme().background)
-            .flex()
-            .flex_col()
-            .gap_2()
-            .p_3()
-            // "All Leagues" button
-            .child(
-                Button::new("all-leagues")
-                    .ghost()
-                    .selected(active_league.is_none())
-                    .flex_1()
-                    .label("All Leagues")
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, event: &MouseDownEvent, _window, cx| {
-                            this.active_league = None;
-                            this.refresh_status();
-                            cx.notify();
-                        }),
-                    ),
-            )
-            // Search box for teams
-            .child(
-                Button::new("search-box")
-                    .ghost()
-                    .flex_1()
-                    .label(if self.search_query.is_empty() {
-                        "🔍 Search teams...".to_string()
-                    } else {
-                        format!("🔍 {}", self.search_query)
-                    })
-                    .on_click(cx.listener(|this, _event: &ClickEvent, _window, cx| {
-                        // TODO: Open search dialog or focus input
-                    })),
-            )
-            // League list
-            .children(leagues.iter().enumerate().map(|(idx, league)| {
-                let selected = active_league
-                    .as_ref()
-                    .map(|active| active == league)
-                    .unwrap_or(false);
-
-                Button::new(("league", idx))
-                    .ghost()
-                    .selected(selected)
-                    .flex_1()
-                    .label(league.clone())
-                    .on_click(cx.listener({
-                        let league_clone = league.clone();
-                        move |this, event: &ClickEvent, window, cx| {
-                            this.active_league = Some(league_clone.clone());
-                            this.refresh_status();
-                            cx.notify();
-                        }
-                    }))
-            }))
-    }
-
-    fn render_add_team_placeholder(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .border_1()
-            .border_dashed()
-            .border_color(cx.theme().border)
-            .rounded_lg()
-            .p_3()
-            .flex()
-            .flex_col()
-            .items_center()
-            .justify_center()
-            .gap_2()
-            .cursor_pointer()
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _event: &MouseDownEvent, _window, cx| {
-                    this.add_team_form.expanded = true;
-                    cx.notify();
-                }),
-            )
-            .child(
-                div()
-                    .w(px(12.0))
-                    .h(px(12.0))
-                    .rounded_full()
-                    .bg(cx.theme().muted)
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(
-                        div()
-                            .text_2xl()
-                            .text_color(cx.theme().muted_foreground)
-                            .child("+"),
-                    ),
-            )
-            .child(
-                div()
-                    .text_sm()
-                    .text_color(cx.theme().muted_foreground)
-                    .child("Add Custom Team"),
-            )
-    }
-
-    fn get_embedded_png(&self, file: &str) -> Option<std::sync::Arc<GpuiImage>> {
-        match file {
-            "assets/icons/dashboard.png" => Some(std::sync::Arc::new(GpuiImage::from_bytes(
-                ImageFormat::Png,
-                include_bytes!("../../assets/icons/dashboard.png").to_vec(),
-            ))),
-            "assets/icons/library.png" => Some(std::sync::Arc::new(GpuiImage::from_bytes(
-                ImageFormat::Png,
-                include_bytes!("../../assets/icons/library.png").to_vec(),
-            ))),
-            "assets/icons/team.png" => Some(std::sync::Arc::new(GpuiImage::from_bytes(
-                ImageFormat::Png,
-                include_bytes!("../../assets/icons/team.png").to_vec(),
-            ))),
-            "assets/icons/detection.png" => Some(std::sync::Arc::new(GpuiImage::from_bytes(
-                ImageFormat::Png,
-                include_bytes!("../../assets/icons/detection.png").to_vec(),
-            ))),
-            "assets/icons/settings.png" => Some(std::sync::Arc::new(GpuiImage::from_bytes(
-                ImageFormat::Png,
-                include_bytes!("../../assets/icons/settings.png").to_vec(),
-            ))),
-            "assets/icons/help.png" => Some(std::sync::Arc::new(GpuiImage::from_bytes(
-                ImageFormat::Png,
-                include_bytes!("../../assets/icons/help.png").to_vec(),
-            ))),
-            "assets/icons/shield.png" => Some(std::sync::Arc::new(GpuiImage::from_bytes(
-                ImageFormat::Png,
-                include_bytes!("../../assets/icons/shield.png").to_vec(),
-            ))),
-            "assets/icons/waveform.png" => Some(std::sync::Arc::new(GpuiImage::from_bytes(
-                ImageFormat::Png,
-                include_bytes!("../../assets/icons/waveform.png").to_vec(),
-            ))),
-            "assets/icons/music.png" => Some(std::sync::Arc::new(GpuiImage::from_bytes(
-                ImageFormat::Png,
-                include_bytes!("../../assets/icons/music.png").to_vec(),
-            ))),
-            "assets/fmgoalmusic_logo.png" => Some(std::sync::Arc::new(GpuiImage::from_bytes(
-                ImageFormat::Png,
-                include_bytes!("../../assets/fmgoalmusic_logo.png").to_vec(),
-            ))),
-            "assets/icons/play.png" => Some(std::sync::Arc::new(GpuiImage::from_bytes(
-                ImageFormat::Png,
-                include_bytes!("../../assets/icons/play.png").to_vec(),
-            ))),
-            "assets/icons/pause.png" => Some(std::sync::Arc::new(GpuiImage::from_bytes(
-                ImageFormat::Png,
-                include_bytes!("../../assets/icons/pause.png").to_vec(),
-            ))),
-            "assets/icons/trash.png" => Some(std::sync::Arc::new(GpuiImage::from_bytes(
-                ImageFormat::Png,
-                include_bytes!("../../assets/icons/trash.png").to_vec(),
-            ))),
-            _ => None,
-        }
-    }
-
-    fn render_tab_icon(&self, tab: AppTab) -> AnyElement {
-        match tab {
-            AppTab::Dashboard => self.render_png_icon("assets/icons/dashboard.png", 18.0, "🏟️"),
-            AppTab::Library => self.render_png_icon("assets/icons/library.png", 18.0, "🎵"),
-            AppTab::TeamSelection => self.render_png_icon("assets/icons/team.png", 18.0, "⚽"),
-            AppTab::Detection => self.render_png_icon("assets/icons/detection.png", 18.0, "🛰"),
-            AppTab::Settings => self.render_png_icon("assets/icons/settings.png", 18.0, "⚙️"),
-            AppTab::Shortcuts => self.render_png_icon("assets/icons/keyboard.png", 18.0, "⌨️"),
-            AppTab::Help => self.render_png_icon("assets/icons/help.png", 18.0, "ℹ️"),
-        }
-    }
-
-    fn render_sidebar(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
-        let state = self.controller.state();
-        let guard = state.lock();
-        let process_state = guard.process_state;
-        let selected_team = guard.selected_team.clone();
-        drop(guard);
-
-        // Get keyboard shortcut hint for toggle monitoring
-        let toggle_shortcut = self
-            .hotkey_config
-            .get(ActionId::ToggleMonitoring)
-            .map(|kb| format!(" ({})", kb.format()))
-            .unwrap_or_default();
-
-        let control_button = if process_state.is_running() {
-            Button::new("stop-detection")
-                .text_color(gpui::white())
-                .bg(gpui::rgb(0x059669))
-                .label(format!("Stop Monitoring{}", toggle_shortcut))
-                .w_full()
-                .h(px(40.0))
-                .on_click(cx.listener(|this, _event: &ClickEvent, window, cx| {
-                    if let Err(err) = this.controller.stop_monitoring() {
-                        this.status_text = format!("{err:#}").into();
-                    } else {
-                        this.refresh_status();
-                    }
-                }))
-        } else {
-            Button::new("start-detection")
-                .text_color(gpui::white())
-                .bg(gpui::rgb(0x059669))
-                .label(format!("Start Monitoring{}", toggle_shortcut))
-                .w_full()
-                .h(px(40.0))
-                .on_click(cx.listener(|this, _event: &ClickEvent, window, cx| {
-                    if let Err(err) = this.controller.start_monitoring() {
-                        this.status_text = format!("{err:#}").into();
-                    } else {
-                        this.refresh_status();
-                    }
-                }))
-        };
-
-        let team_summary = selected_team
-            .map(|team| format!("Watching {}", team.display_name))
-            .unwrap_or_else(|| "Watching any team".to_string());
-
-        div()
-            .flex()
-            .flex_col()
-            .gap_4()
-            .p_5()
-            .bg(cx.theme().sidebar)
-            .text_color(cx.theme().sidebar_foreground)
-            .min_w(px(240.0))
-            .max_w(px(320.0))
-            .flex_shrink()
-            .h_full()
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .child(
-                                if let Some(image) =
-                                    self.get_embedded_png("assets/fmgoalmusic_logo.png")
-                                {
-                                    img(image)
-                                        .w(px(24.0))
-                                        .h(px(24.0))
-                                        .rounded_full()
-                                        .object_fit(ObjectFit::Contain)
-                                        .into_any()
-                                } else {
-                                    div().text_lg().child("🎵").into_any()
-                                },
-                            )
-                            .child(div().text_lg().font_black().child("FM Goal Musics")),
-                    )
-                    .child(
-                        div()
-                            .text_sm()
-                            .text_color(cx.theme().muted_foreground)
-                            .child("Monitoring: Monitor 1"),
-                    ),
-            )
-            .child(control_button)
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .children(AppTab::ALL.iter().enumerate().map(|(idx, tab)| {
-                        let tab_value = *tab;
-                        Button::new(("sidebar-tab", idx))
-                            .ghost()
-                            .selected(self.active_tab == tab_value)
-                            .px_3()
-                            .py_3()
-                            .h(px(40.0))
-                            .w_full()
-                            .justify_start()
-                            .when(self.active_tab == tab_value, |b| b.bg(gpui::rgb(0x252525)))
-                            .on_click(cx.listener(
-                                move |this, _event: &ClickEvent, _window, _cx| {
-                                    this.active_tab = tab_value;
-                                },
-                            ))
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap_3()
-                                    .child(self.render_tab_icon(tab_value))
-                                    .child(div().flex().flex_col().gap_0().child(
-                                        div().text_sm().font_semibold().child(tab_value.title()),
-                                    )),
-                            )
-                    })),
-            )
-    }
-
     fn render_library_tab(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let state = self.controller.state();
-        let (music_list, selected_index, playlist_indices, ambiance_enabled, ambiance_path) = {
+        let (
+            music_list,
+            selected_index,
+            playlist_indices,
+            ambiance_enabled,
+            ambiance_path,
+            stadium_enabled,
+            goal_music_start_offsets,
+            ambiance_offset,
+        ) = {
             let guard = state.lock();
             (
                 guard.music_list.clone(),
@@ -1720,6 +1317,9 @@ impl MainView {
                 guard.goal_music_indices.clone(),
                 guard.ambiance_enabled,
                 guard.goal_ambiance_path.clone(),
+                guard.stadium_effect_enabled,
+                guard.goal_music_start_offsets.clone(),
+                guard.ambiance_start_offset_ms,
             )
         };
 
@@ -1730,13 +1330,55 @@ impl MainView {
             .flex_col()
             .gap_4()
             .child(header)
+            .child(self.render_stadium_toggle(cx, stadium_enabled))
             .child(self.render_music_collection_panel(
                 cx,
                 &music_list,
                 selected_index,
                 &playlist_indices,
+                &goal_music_start_offsets,
             ))
-            .child(self.render_ambiance_panel(cx, ambiance_enabled, ambiance_path))
+            .child(self.render_ambiance_panel(cx, ambiance_enabled, ambiance_path, ambiance_offset))
+    }
+
+    fn render_stadium_toggle(&mut self, cx: &mut Context<Self>, enabled: bool) -> impl IntoElement {
+        div()
+            .bg(cx.theme().group_box)
+            .border_1()
+            .border_color(cx.theme().border)
+            .rounded_lg()
+            .p_4()
+            .flex()
+            .items_center()
+            .justify_between()
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(div().text_lg().font_semibold().child("Stadium effect"))
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(
+                                "Adds high-energy reverb/EQ to goal music and ambience using preprocessed audio.",
+                            ),
+                    ),
+            )
+            .child(
+                Switch::new("stadium-effect-toggle")
+                    .checked(enabled)
+                    .label("Enabled")
+                    .on_click(cx.listener(|this, checked: &bool, _window, cx| {
+                        if let Err(err) = this.controller.set_stadium_effect_enabled(*checked) {
+                            this.status_text = format!("{err:#}").into();
+                        } else {
+                            this.refresh_status();
+                        }
+                        cx.notify();
+                    })),
+            )
     }
 
     fn render_music_collection_panel(
@@ -1745,6 +1387,7 @@ impl MainView {
         music_list: &[MusicEntry],
         selected_index: Option<usize>,
         playlist_indices: &[usize],
+        goal_music_start_offsets: &[u64],
     ) -> impl IntoElement {
         let header_row = div()
             .flex()
@@ -1771,22 +1414,20 @@ impl MainView {
                     })),
             );
 
-        let playlist_summary = {
-            if playlist_indices.is_empty() {
-                "No tracks in the goal playlist yet.".to_string()
-            } else if playlist_indices.len() == 1 {
-                let idx = playlist_indices[0];
-                if let Some(entry) = music_list.get(idx) {
-                    format!("Playlist: {}", entry.name)
-                } else {
-                    "Playlist: 1 track".to_string()
-                }
+        let playlist_summary = if playlist_indices.is_empty() {
+            "No tracks in the goal playlist yet.".to_string()
+        } else if playlist_indices.len() == 1 {
+            let idx = playlist_indices[0];
+            if let Some(entry) = music_list.get(idx) {
+                format!("Playlist: {}", entry.name)
             } else {
-                format!(
-                    "Playlist: {} tracks (random, no repeat last track)",
-                    playlist_indices.len()
-                )
+                "Playlist: 1 track".to_string()
             }
+        } else {
+            format!(
+                "Playlist: {} tracks (random, no repeat last track)",
+                playlist_indices.len()
+            )
         };
 
         let list_body = if music_list.is_empty() {
@@ -1830,8 +1471,9 @@ impl MainView {
                 .gap_2()
                 .children(music_list.iter().enumerate().map(|(idx, entry)| {
                     let duration = self.get_audio_duration(entry.path.to_str().unwrap_or(""));
+                    let offset_ms = goal_music_start_offsets.get(idx).copied().unwrap_or(0);
+                    let offset_label = Self::format_time_mmss(offset_ms);
 
-                    // Check if this music is currently being previewed
                     let is_previewing = self
                         .music_preview
                         .as_ref()
@@ -1900,6 +1542,77 @@ impl MainView {
                                 })),
                         )
                         .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_1p5()
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child(format!("Start offset: {offset_label}")),
+                                )
+                                .child(
+                                    Button::new(("offset-dec", idx))
+                                        .ghost()
+                                        .label("−1s")
+                                        .on_click(cx.listener({
+                                            let idx = idx;
+                                            move |this, _event: &ClickEvent, _window, cx| {
+                                                let current = {
+                                                    let state = this.controller.state();
+                                                    let guard = state.lock();
+                                                    guard
+                                                        .goal_music_start_offsets
+                                                        .get(idx)
+                                                        .copied()
+                                                        .unwrap_or(0)
+                                                };
+                                                let new_val = current.saturating_sub(1_000);
+                                                if let Err(err) = this
+                                                    .controller
+                                                    .set_goal_music_start_offset(idx, new_val)
+                                                {
+                                                    this.status_text = format!("{err:#}").into();
+                                                } else {
+                                                    this.refresh_status();
+                                                }
+                                                cx.notify();
+                                            }
+                                        })),
+                                )
+                                .child(
+                                    Button::new(("offset-inc", idx))
+                                        .ghost()
+                                        .label("+1s")
+                                        .on_click(cx.listener({
+                                            let idx = idx;
+                                            move |this, _event: &ClickEvent, _window, cx| {
+                                                let current = {
+                                                    let state = this.controller.state();
+                                                    let guard = state.lock();
+                                                    guard
+                                                        .goal_music_start_offsets
+                                                        .get(idx)
+                                                        .copied()
+                                                        .unwrap_or(0)
+                                                };
+                                                let new_val =
+                                                    (current + 1_000).min(MAX_STADIUM_WINDOW_MS);
+                                                if let Err(err) = this
+                                                    .controller
+                                                    .set_goal_music_start_offset(idx, new_val)
+                                                {
+                                                    this.status_text = format!("{err:#}").into();
+                                                } else {
+                                                    this.refresh_status();
+                                                }
+                                                cx.notify();
+                                            }
+                                        })),
+                                ),
+                        )
+                        .child(
                             Button::new(("music-preview", idx))
                                 .ghost()
                                 .child(if is_previewing {
@@ -1963,6 +1676,7 @@ impl MainView {
         cx: &mut Context<Self>,
         _ambiance_enabled: bool,
         ambiance_path: Option<String>,
+        ambiance_offset: u64,
     ) -> impl IntoElement {
         let header_row = div()
             .flex()
@@ -2049,6 +1763,57 @@ impl MainView {
                         })),
                 )
                 .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(format!(
+                                    "Start offset: {}",
+                                    Self::format_time_mmss(ambiance_offset)
+                                )),
+                        )
+                        .child(
+                            Button::new("ambiance-offset-dec")
+                                .ghost()
+                                .label("−1s")
+                                .on_click(cx.listener(|this, _event: &ClickEvent, _window, cx| {
+                                    let current =
+                                        this.controller.state().lock().ambiance_start_offset_ms;
+                                    let new_val = current.saturating_sub(1_000);
+                                    if let Err(err) =
+                                        this.controller.set_ambiance_start_offset_ms(new_val)
+                                    {
+                                        this.status_text = format!("{err:#}").into();
+                                    } else {
+                                        this.refresh_status();
+                                    }
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            Button::new("ambiance-offset-inc")
+                                .ghost()
+                                .label("+1s")
+                                .on_click(cx.listener(|this, _event: &ClickEvent, _window, cx| {
+                                    let current =
+                                        this.controller.state().lock().ambiance_start_offset_ms;
+                                    let new_val = (current + 1_000).min(MAX_STADIUM_WINDOW_MS);
+                                    if let Err(err) =
+                                        this.controller.set_ambiance_start_offset_ms(new_val)
+                                    {
+                                        this.status_text = format!("{err:#}").into();
+                                    } else {
+                                        this.refresh_status();
+                                    }
+                                    cx.notify();
+                                })),
+                        ),
+                )
+                .child(
                     Button::new("ambience-remove")
                         .ghost()
                         .child(self.render_png_icon("assets/icons/trash.png", 20.0, "🗑"))
@@ -2109,6 +1874,13 @@ impl MainView {
             .gap_3()
             .child(header_row)
             .child(list_body)
+    }
+
+    fn format_time_mmss(ms: u64) -> String {
+        let seconds = ms / 1_000;
+        let minutes = seconds / 60;
+        let secs = seconds % 60;
+        format!("{}:{:02}", minutes, secs)
     }
 
     fn render_music_inspector_panel(
@@ -2361,6 +2133,80 @@ impl MainView {
                     .child(team_grid),
             )
             .child(self.render_add_team_section(cx, &leagues))
+    }
+
+    fn render_team_card(
+        &mut self,
+        cx: &mut Context<Self>,
+        team_key: &str,
+        display_name: &str,
+        is_selected: bool,
+        idx: usize,
+        league: &str,
+    ) -> AnyElement {
+        let league_name = league.to_string();
+        let team_key_owned = team_key.to_string();
+        let display = display_name.to_string();
+
+        Button::new(("team-card", idx))
+            .ghost()
+            .selected(is_selected)
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .p_3()
+                    .rounded_lg()
+                    .bg(cx.theme().list)
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(self.render_team_logo(&team_key_owned, &league_name, 48.0, cx)),
+                    )
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_semibold()
+                            .text_color(cx.theme().foreground)
+                            .child(display),
+                    ),
+            )
+            .on_click(cx.listener(move |this, _event: &ClickEvent, _window, cx| {
+                if let Err(err) = this.controller.select_team(&league_name, &team_key_owned) {
+                    this.status_text = format!("{err:#}").into();
+                } else {
+                    this.refresh_status();
+                }
+                cx.notify();
+            }))
+            .into_any_element()
+    }
+
+    fn render_add_team_placeholder(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        Button::new("add-team-placeholder")
+            .ghost()
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .p_3()
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(cx.theme().border)
+                    .text_sm()
+                    .text_color(cx.theme().muted_foreground)
+                    .child("➕ Add Custom Team"),
+            )
+            .on_click(cx.listener(|this, _event: &ClickEvent, _window, cx| {
+                this.add_team_form.expanded = true;
+                cx.notify();
+            }))
+            .into_any_element()
     }
 
     fn submit_team_form(
@@ -3850,7 +3696,31 @@ impl MainView {
         }
 
         self.stop_music_preview();
-        let data = self.get_or_load_audio_data(path)?;
+        // Apply stadium preprocessing for preview if enabled
+        let processed_path = {
+            let state = self.controller.state();
+            let guard = state.lock();
+            let stadium_enabled = guard.stadium_effect_enabled;
+            let music_length_ms = guard.music_length_ms;
+            let start_offset_ms = guard
+                .selected_music_index
+                .and_then(|idx| guard.goal_music_start_offsets.get(idx).copied())
+                .unwrap_or(0);
+
+            if stadium_enabled {
+                ensure_stadium_wav_for_window(
+                    path,
+                    start_offset_ms,
+                    music_length_ms,
+                    StadiumProfile::GoalMusic,
+                )
+                .unwrap_or_else(|_| path.to_path_buf())
+            } else {
+                path.to_path_buf()
+            }
+        };
+
+        let data = self.get_or_load_audio_data(&processed_path)?;
         let manager =
             AudioManager::from_preloaded(data).map_err(|e| format!("Preview init failed: {e}"))?;
         self.music_preview = Some(PreviewSound {
@@ -3871,7 +3741,28 @@ impl MainView {
         }
 
         self.stop_ambiance_preview();
-        let data = self.get_or_load_audio_data(path)?;
+        // Apply stadium preprocessing for ambiance preview if enabled
+        let processed_path = {
+            let state = self.controller.state();
+            let guard = state.lock();
+            let stadium_enabled = guard.stadium_effect_enabled;
+            let start_offset_ms = guard.ambiance_start_offset_ms;
+            let window_ms = guard.ambiance_length_ms;
+
+            if stadium_enabled {
+                ensure_stadium_wav_for_window(
+                    path,
+                    start_offset_ms,
+                    window_ms,
+                    StadiumProfile::Ambiance,
+                )
+                .unwrap_or_else(|_| path.to_path_buf())
+            } else {
+                path.to_path_buf()
+            }
+        };
+
+        let data = self.get_or_load_audio_data(&processed_path)?;
         let manager =
             AudioManager::from_preloaded(data).map_err(|e| format!("Ambiance init failed: {e}"))?;
         self.ambiance_preview = Some(PreviewSound {
@@ -4395,6 +4286,58 @@ impl MainView {
                     )
                     .child(div().flex_grow().min_w(px(320.0)).child(app_info_card)),
             )
+    }
+
+    fn render_sidebar(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        let tabs = AppTab::ALL;
+
+        let nav_items = tabs.iter().enumerate().map(|(idx, tab)| {
+            let is_active = self.active_tab == *tab;
+            let icon = tab.icon();
+            let label = tab.title();
+
+            Button::new(("sidebar-tab", idx))
+                .ghost()
+                .selected(is_active)
+                .w_full()
+                .justify_start()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(div().text_lg().child(icon))
+                        .child(div().text_sm().font_semibold().child(label)),
+                )
+                .on_click(cx.listener({
+                    let tab = *tab;
+                    move |this, _event: &ClickEvent, _window, cx| {
+                        this.active_tab = tab;
+                        cx.notify();
+                    }
+                }))
+                .into_any_element()
+        });
+
+        div()
+            .w(px(260.0))
+            .h_full()
+            .bg(cx.theme().sidebar)
+            .border_r_1()
+            .border_color(cx.theme().border)
+            .flex()
+            .flex_col()
+            .gap_4()
+            .p_4()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(self.render_png_icon("assets/icons/waveform.png", 20.0, "⚽"))
+                    .child(div().text_sm().font_semibold().child("FM Goal Music")),
+            )
+            .child(div().flex().flex_col().gap_1().children(nav_items))
     }
 
     fn render_footer(&self, cx: &mut Context<Self>) -> impl IntoElement {

@@ -78,6 +78,11 @@ pub struct Config {
     #[serde(default)]
     pub goal_music_indices: Vec<usize>,
 
+    /// Per-track start offsets for goal music (milliseconds)
+    /// Indexed in parallel with `music_list`.
+    #[serde(default)]
+    pub goal_music_start_offsets: Vec<u64>,
+
     /// Path to goal ambiance sound
     #[serde(default)]
     pub goal_ambiance_path: Option<String>,
@@ -101,6 +106,14 @@ pub struct Config {
     /// Ambiance length in milliseconds (0 = no limit)  
     #[serde(default = "default_ambiance_length")]
     pub ambiance_length_ms: u64,
+
+    /// Global stadium effect toggle
+    #[serde(default)]
+    pub stadium_effect_enabled: bool,
+
+    /// Ambiance start offset in milliseconds
+    #[serde(default)]
+    pub ambiance_start_offset_ms: u64,
 
     /// Selected team for conditional audio playback
     #[serde(default)]
@@ -158,12 +171,15 @@ impl Default for Config {
             music_list: Vec::new(),
             selected_music_index: None,
             goal_music_indices: Vec::new(),
+            goal_music_start_offsets: Vec::new(),
             goal_ambiance_path: None,
             ambiance_enabled: default_ambiance_enabled(),
             music_volume: default_music_volume(),
             ambiance_volume: default_ambiance_volume(),
             music_length_ms: default_music_length(),
             ambiance_length_ms: default_ambiance_length(),
+            stadium_effect_enabled: false,
+            ambiance_start_offset_ms: 0,
             selected_team: None,
             auto_check_updates: default_auto_check_updates(),
             skipped_version: None,
