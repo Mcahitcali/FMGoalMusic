@@ -7,10 +7,10 @@ use std::{
 use dirs::config_dir;
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    div, img, px, AnyElement, AppContext, Bounds, ClickEvent, Context, CursorStyle, Entity,
-    FocusHandle, Focusable, Image as GpuiImage, ImageFormat, InteractiveElement, IntoElement,
-    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, ParentElement, Pixels,
-    Point, Render, SharedString, Styled, StyledImage, Subscription, Window,
+    div, img, px, AnyElement, AppContext, Bounds, ClickEvent, Context, CursorStyle, Element,
+    Entity, FocusHandle, Focusable, Image as GpuiImage, ImageFormat, InteractiveElement,
+    IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit,
+    ParentElement, Pixels, Point, Render, SharedString, Styled, StyledImage, Subscription, Window,
 };
 use gpui_component::{
     button::{Button, ButtonVariants},
@@ -27,7 +27,12 @@ use super::controller::{GuiController, RegionCapture};
 use super::hotkeys::{ActionId, HotkeyConfig};
 use super::state::AppTab;
 use crate::audio::AudioManager;
-use crate::stadium_audio::{ensure_stadium_wav_for_window, StadiumProfile, MAX_STADIUM_WINDOW_MS};
+use crate::stadium_audio::{
+    ensure_stadium_wav_for_window,
+    ensure_windowed_wav_for_offset,
+    StadiumProfile,
+    MAX_STADIUM_WINDOW_MS,
+};
 use crate::state::{MusicEntry, ProcessState};
 
 struct PreviewSound {
@@ -263,6 +268,33 @@ impl SelectItem for LanguageOption {
     }
 }
 
+#[derive(Clone)]
+struct PresetOption {
+    label: SharedString,
+    preset: crate::stadium_audio::StadiumPreset,
+}
+
+impl PresetOption {
+    fn new(label: impl Into<SharedString>, preset: crate::stadium_audio::StadiumPreset) -> Self {
+        Self {
+            label: label.into(),
+            preset,
+        }
+    }
+}
+
+impl SelectItem for PresetOption {
+    type Value = crate::stadium_audio::StadiumPreset;
+
+    fn title(&self) -> SharedString {
+        self.label.clone()
+    }
+
+    fn value(&self) -> &Self::Value {
+        &self.preset
+    }
+}
+
 pub struct MainView {
     controller: GuiController,
     focus_handle: FocusHandle,
@@ -273,9 +305,13 @@ pub struct MainView {
     ambiance_volume_slider: Entity<SliderState>,
     music_length_slider: Entity<SliderState>,
     ambiance_length_slider: Entity<SliderState>,
+    stadium_intensity_slider: Entity<SliderState>,
+    stadium_preset_select: Entity<SelectState<Vec<PresetOption>>>,
     ocr_slider: Entity<SliderState>,
     debounce_slider: Entity<SliderState>,
     language_select: Entity<SelectState<Vec<LanguageOption>>>,
+    goal_offset_input: Entity<InputState>,
+    ambiance_offset_input: Entity<InputState>,
     custom_phrase_input: Entity<InputState>,
     subscriptions: Vec<Subscription>,
     music_preview: Option<PreviewSound>,
@@ -310,23 +346,99 @@ impl MainView {
         Ok(())
     }
 
-    fn render_png_icon(&self, path_str: &str, size: f32, fallback_emoji: &str) -> AnyElement {
-        let path = PathBuf::from(path_str);
-        if path.exists() {
-            img(path)
+    fn get_embedded_png(&self, file: &str) -> Option<Arc<GpuiImage>> {
+        match file {
+            "assets/icons/dashboard.png" => Some(Arc::new(GpuiImage::from_bytes(
+                ImageFormat::Png,
+                include_bytes!("../../assets/icons/dashboard.png").to_vec(),
+            ))),
+            "assets/icons/library.png" => Some(Arc::new(GpuiImage::from_bytes(
+                ImageFormat::Png,
+                include_bytes!("../../assets/icons/library.png").to_vec(),
+            ))),
+            "assets/icons/team.png" => Some(Arc::new(GpuiImage::from_bytes(
+                ImageFormat::Png,
+                include_bytes!("../../assets/icons/team.png").to_vec(),
+            ))),
+            "assets/icons/detection.png" => Some(Arc::new(GpuiImage::from_bytes(
+                ImageFormat::Png,
+                include_bytes!("../../assets/icons/detection.png").to_vec(),
+            ))),
+            "assets/icons/settings.png" => Some(Arc::new(GpuiImage::from_bytes(
+                ImageFormat::Png,
+                include_bytes!("../../assets/icons/settings.png").to_vec(),
+            ))),
+            "assets/icons/help.png" => Some(Arc::new(GpuiImage::from_bytes(
+                ImageFormat::Png,
+                include_bytes!("../../assets/icons/help.png").to_vec(),
+            ))),
+            "assets/icons/shield.png" => Some(Arc::new(GpuiImage::from_bytes(
+                ImageFormat::Png,
+                include_bytes!("../../assets/icons/shield.png").to_vec(),
+            ))),
+            "assets/icons/waveform.png" => Some(Arc::new(GpuiImage::from_bytes(
+                ImageFormat::Png,
+                include_bytes!("../../assets/icons/waveform.png").to_vec(),
+            ))),
+            "assets/icons/music.png" => Some(Arc::new(GpuiImage::from_bytes(
+                ImageFormat::Png,
+                include_bytes!("../../assets/icons/music.png").to_vec(),
+            ))),
+            "assets/fmgoalmusic_logo.png" => Some(Arc::new(GpuiImage::from_bytes(
+                ImageFormat::Png,
+                include_bytes!("../../assets/fmgoalmusic_logo.png").to_vec(),
+            ))),
+            "assets/icons/play.png" => Some(Arc::new(GpuiImage::from_bytes(
+                ImageFormat::Png,
+                include_bytes!("../../assets/icons/play.png").to_vec(),
+            ))),
+            "assets/icons/pause.png" => Some(Arc::new(GpuiImage::from_bytes(
+                ImageFormat::Png,
+                include_bytes!("../../assets/icons/pause.png").to_vec(),
+            ))),
+            "assets/icons/trash.png" => Some(Arc::new(GpuiImage::from_bytes(
+                ImageFormat::Png,
+                include_bytes!("../../assets/icons/trash.png").to_vec(),
+            ))),
+            _ => None,
+        }
+    }
+
+    fn render_png_icon(&self, file: &str, size: f32, alt: &str) -> AnyElement {
+        if let Some(image) = self.get_embedded_png(file) {
+            img(image)
+                .object_fit(ObjectFit::Contain)
+                .w(px(size))
+                .h(px(size))
+                .into_any_element()
+        } else if Path::new(file).exists() {
+            img(file)
                 .object_fit(ObjectFit::Contain)
                 .w(px(size))
                 .h(px(size))
                 .into_any_element()
         } else {
-            div()
-                .w(px(size))
-                .h(px(size))
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(fallback_emoji.to_string())
-                .into_any_element()
+            div().text_xl().child(alt.to_string()).into_any_element()
+        }
+    }
+
+    fn render_tab_icon(&self, tab: AppTab) -> AnyElement {
+        match tab {
+            AppTab::Dashboard => self.render_png_icon("assets/icons/dashboard.png", 18.0, "🏟️"),
+            AppTab::Library => self.render_png_icon("assets/icons/library.png", 18.0, "🎵"),
+            AppTab::TeamSelection => {
+                self.render_png_icon("assets/icons/team.png", 18.0, "⚽")
+            }
+            AppTab::Detection => {
+                self.render_png_icon("assets/icons/detection.png", 18.0, "🛰")
+            }
+            AppTab::Settings => {
+                self.render_png_icon("assets/icons/settings.png", 18.0, "⚙️")
+            }
+            AppTab::Shortcuts => {
+                self.render_png_icon("assets/icons/keyboard.png", 18.0, "⌨️")
+            }
+            AppTab::Help => self.render_png_icon("assets/icons/help.png", 18.0, "ℹ️"),
         }
     }
 
@@ -335,34 +447,78 @@ impl MainView {
         team_key: &str,
         league: &str,
         size: f32,
-        _cx: &mut Context<Self>,
+        cx: &mut Context<Self>,
     ) -> AnyElement {
-        if let Some(base) = config_dir() {
-            let logo_path = base
-                .join("FMGoalMusic")
+        // Try to load logo from user config directory
+        let logo_path = if let Some(base) = config_dir() {
+            base.join("FMGoalMusic")
                 .join("teams")
                 .join(league)
-                .join(format!("{}.png", team_key));
+                .join(format!("{}.png", team_key))
+        } else {
+            PathBuf::new()
+        };
 
-            if logo_path.exists() {
-                return img(logo_path)
+        tracing::debug!(
+            "[logo] Attempting to load logo for team: {} (league: {})",
+            team_key,
+            league
+        );
+        tracing::debug!("[logo] Logo path: {}", logo_path.display());
+        tracing::debug!("[logo] Logo exists: {}", logo_path.exists());
+
+        if logo_path.exists() {
+            let path_str = logo_path.to_string_lossy().to_string();
+            tracing::info!("[logo] Successfully loading logo from: {}", path_str);
+
+            // Read the image file and load it as GPUI image
+            if let Ok(image_data) = fs::read(&logo_path) {
+                let gpui_image = GpuiImage::from_bytes(ImageFormat::Png, image_data);
+                img(Arc::new(gpui_image))
                     .object_fit(ObjectFit::Contain)
                     .w(px(size))
                     .h(px(size))
-                    .into_any_element();
-            }
-        }
+                    .into_any_element()
+            } else {
+                tracing::error!("[logo] Failed to read logo file: {}", path_str);
+                // Fallback to initial
+                let initial = team_key
+                    .chars()
+                    .find(|c| c.is_alphabetic())
+                    .map(|c| c.to_string())
+                    .unwrap_or_else(|| "?".to_string());
 
-        div()
-            .w(px(size))
-            .h(px(size))
-            .rounded_full()
-            .bg(gpui::rgb(0x111827))
-            .flex()
-            .items_center()
-            .justify_center()
-            .child("⚽")
-            .into_any_element()
+                div()
+                    .w(px(size))
+                    .h(px(size))
+                    .bg(cx.theme().muted)
+                    .rounded_full()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(div().text_2xl().child(initial))
+                    .into_any_element()
+            }
+        } else {
+            tracing::warn!("[logo] Logo not found for {} in {}", team_key, league);
+            // Fallback: show first letter of team key in a circle
+            let initial = team_key
+                .chars()
+                .find(|c| c.is_alphabetic())
+                .map(|c| c.to_string())
+                .unwrap_or_else(|| "?".to_string());
+
+            div()
+                .w(px(size))
+                .h(px(size))
+                .bg(cx.theme().muted)
+                .rounded_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(div().text_2xl().child(initial))
+                .into_any_element()
+        }
     }
 
     pub fn new(window: &mut Window, cx: &mut Context<Self>, controller: GuiController) -> Self {
@@ -376,6 +532,7 @@ impl MainView {
             debounce_ms,
             selected_team,
             selected_monitor_index,
+            stadium_intensity,
         ) = {
             let state = controller.state();
             let guard = state.lock();
@@ -388,6 +545,7 @@ impl MainView {
                 guard.debounce_ms,
                 guard.selected_team.clone(),
                 guard.selected_monitor_index,
+                guard.stadium_intensity,
             )
         };
 
@@ -424,6 +582,13 @@ impl MainView {
                 .step(1.)
                 .default_value((ambiance_length_ms as f32 / 1000.0).clamp(1.0, 60.0))
         });
+        let stadium_intensity_slider = cx.new(|_| {
+            SliderState::new()
+                .min(0.)
+                .max(200.)
+                .step(1.)
+                .default_value((stadium_intensity * 100.0).clamp(0.0, 200.0))
+        });
         let ocr_slider = cx.new(|_| {
             SliderState::new()
                 .min(0.)
@@ -450,9 +615,30 @@ impl MainView {
             cx.new(|cx| SelectState::new(lang_data.clone(), None, window, cx))
         };
 
-        // Custom phrase input
+        // Stadium preset selector
+        let presets = GuiController::get_all_stadium_presets();
+        let preset_options = presets
+            .into_iter()
+            .map(|(preset, name)| PresetOption::new(name, preset))
+            .collect::<Vec<_>>();
+        let stadium_preset_select = {
+            let preset_data = preset_options.clone();
+            cx.new(|cx| SelectState::new(preset_data.clone(), None, window, cx))
+        };
+
+        // Custom phrase and offset inputs
         let custom_phrase_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("Add custom goal phrase"));
+        let goal_offset_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("mm:ss")
+                .clean_on_escape()
+        });
+        let ambiance_offset_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("mm:ss")
+                .clean_on_escape()
+        });
         let active_league = selected_team.as_ref().map(|team| team.league.clone());
 
         let team_name_input = cx.new(|cx| {
@@ -510,9 +696,13 @@ impl MainView {
             ambiance_volume_slider,
             music_length_slider,
             ambiance_length_slider,
+            stadium_intensity_slider,
+            stadium_preset_select,
             ocr_slider,
             debounce_slider,
             language_select,
+            goal_offset_input,
+            ambiance_offset_input,
             custom_phrase_input,
             subscriptions: Vec::new(),
             music_preview: None,
@@ -541,6 +731,7 @@ impl MainView {
         view.register_slider_subscriptions(cx);
         view.register_monitor_subscription(cx);
         view.register_language_subscription(cx);
+        view.register_preset_subscription(cx);
         view
     }
 
@@ -619,6 +810,22 @@ impl MainView {
         );
         self.subscriptions.push(subscribe_ambiance_length);
 
+        let subscribe_stadium_intensity = cx.subscribe(
+            &self.stadium_intensity_slider,
+            |this, _, event: &SliderEvent, cx| match event {
+                SliderEvent::Change(value) => {
+                    let pct = value.start().clamp(0.0, 200.0);
+                    if let Err(err) = this.controller.set_stadium_intensity(pct / 100.0) {
+                        this.status_text = format!("{err:#}").into();
+                    } else {
+                        this.refresh_status();
+                    }
+                    cx.notify();
+                }
+            },
+        );
+        self.subscriptions.push(subscribe_stadium_intensity);
+
         let subscribe_ocr =
             cx.subscribe(
                 &self.ocr_slider,
@@ -679,6 +886,22 @@ impl MainView {
             |this, _, event: &SelectEvent<Vec<LanguageOption>>, _cx| {
                 if let SelectEvent::Confirm(Some(language)) = event {
                     if let Err(err) = this.controller.set_selected_language(*language) {
+                        this.status_text = format!("{err:#}").into();
+                    } else {
+                        this.refresh_status();
+                    }
+                }
+            },
+        );
+        self.subscriptions.push(subscription);
+    }
+
+    fn register_preset_subscription(&mut self, cx: &mut Context<Self>) {
+        let subscription = cx.subscribe(
+            &self.stadium_preset_select,
+            |this, _, event: &SelectEvent<Vec<PresetOption>>, _cx| {
+                if let SelectEvent::Confirm(Some(preset)) = event {
+                    if let Err(err) = this.controller.set_stadium_preset(*preset) {
                         this.status_text = format!("{err:#}").into();
                     } else {
                         this.refresh_status();
@@ -1273,23 +1496,19 @@ impl MainView {
         }
     }
 
-    fn get_audio_duration(&self, path: &str) -> String {
+    fn get_audio_duration_ms(&self, path: &str) -> Option<u64> {
         use rodio::{Decoder, Source};
         use std::fs::File;
         use std::io::BufReader;
 
-        let file = match File::open(path) {
-            Ok(f) => f,
-            Err(_) => return "?:??".to_string(),
-        };
+        let file = File::open(path).ok()?;
+        let source = Decoder::new(BufReader::new(file)).ok()?;
+        source.total_duration().map(|d| d.as_millis() as u64)
+    }
 
-        let source = match Decoder::new(BufReader::new(file)) {
-            Ok(s) => s,
-            Err(_) => return "?:??".to_string(),
-        };
-
-        if let Some(duration) = source.total_duration() {
-            let total_secs = duration.as_secs();
+    fn get_audio_duration(&self, path: &str) -> String {
+        if let Some(ms) = self.get_audio_duration_ms(path) {
+            let total_secs = ms / 1000;
             let minutes = total_secs / 60;
             let seconds = total_secs % 60;
             format!("{}:{:02}", minutes, seconds)
@@ -1342,6 +1561,20 @@ impl MainView {
     }
 
     fn render_stadium_toggle(&mut self, cx: &mut Context<Self>, enabled: bool) -> impl IntoElement {
+        let intensity_pct = self
+            .stadium_intensity_slider
+            .read(cx)
+            .value()
+            .start();
+        let intensity_pct = if intensity_pct.is_nan() {
+            let state = self.controller.state();
+            let guard = state.lock();
+            guard.stadium_intensity * 100.0
+        } else {
+            intensity_pct
+        };
+        let intensity_label = format!("{:.0}%", intensity_pct);
+
         div()
             .bg(cx.theme().group_box)
             .border_1()
@@ -1349,35 +1582,86 @@ impl MainView {
             .rounded_lg()
             .p_4()
             .flex()
-            .items_center()
-            .justify_between()
+            .flex_col()
+            .gap_3()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(div().text_lg().font_semibold().child("Stadium effect"))
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(
+                                        "Adds high-energy reverb/EQ to goal music and ambience using preprocessed audio.",
+                                    ),
+                            ),
+                    )
+                    .child(
+                        Switch::new("stadium-effect-toggle")
+                            .checked(enabled)
+                            .label("Enabled")
+                            .on_click(cx.listener(|this, checked: &bool, _window, cx| {
+                                if let Err(err) =
+                                    this.controller.set_stadium_effect_enabled(*checked)
+                                {
+                                    this.status_text = format!("{err:#}").into();
+                                } else {
+                                    this.refresh_status();
+                                }
+                                cx.notify();
+                            })),
+                    ),
+            )
             .child(
                 div()
                     .flex()
                     .flex_col()
                     .gap_1()
-                    .child(div().text_lg().font_semibold().child("Stadium effect"))
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_semibold()
+                            .child("Stadium preset"),
+                    )
                     .child(
                         div()
                             .text_sm()
                             .text_color(cx.theme().muted_foreground)
-                            .child(
-                                "Adds high-energy reverb/EQ to goal music and ambience using preprocessed audio.",
-                            ),
-                    ),
+                            .child("Sound design profile for stadium atmosphere"),
+                    )
+                    .child(Select::new(&self.stadium_preset_select)),
             )
             .child(
-                Switch::new("stadium-effect-toggle")
-                    .checked(enabled)
-                    .label("Enabled")
-                    .on_click(cx.listener(|this, checked: &bool, _window, cx| {
-                        if let Err(err) = this.controller.set_stadium_effect_enabled(*checked) {
-                            this.status_text = format!("{err:#}").into();
-                        } else {
-                            this.refresh_status();
-                        }
-                        cx.notify();
-                    })),
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
+                            .flex()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_semibold()
+                                    .child("Stadium intensity"),
+                            )
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(intensity_label),
+                            ),
+                    )
+                    .child(Slider::new(&self.stadium_intensity_slider)),
             )
     }
 
@@ -1545,72 +1829,64 @@ impl MainView {
                             div()
                                 .flex()
                                 .items_center()
-                                .gap_1p5()
+                                .gap_2()
                                 .child(
                                     div()
                                         .text_sm()
                                         .text_color(cx.theme().muted_foreground)
                                         .child(format!("Start offset: {offset_label}")),
                                 )
-                                .child(
-                                    Button::new(("offset-dec", idx))
-                                        .ghost()
-                                        .label("−1s")
-                                        .on_click(cx.listener({
-                                            let idx = idx;
-                                            move |this, _event: &ClickEvent, _window, cx| {
-                                                let current = {
-                                                    let state = this.controller.state();
-                                                    let guard = state.lock();
-                                                    guard
-                                                        .goal_music_start_offsets
-                                                        .get(idx)
-                                                        .copied()
-                                                        .unwrap_or(0)
-                                                };
-                                                let new_val = current.saturating_sub(1_000);
-                                                if let Err(err) = this
-                                                    .controller
-                                                    .set_goal_music_start_offset(idx, new_val)
-                                                {
-                                                    this.status_text = format!("{err:#}").into();
-                                                } else {
-                                                    this.refresh_status();
-                                                }
-                                                cx.notify();
-                                            }
-                                        })),
-                                )
-                                .child(
-                                    Button::new(("offset-inc", idx))
-                                        .ghost()
-                                        .label("+1s")
-                                        .on_click(cx.listener({
-                                            let idx = idx;
-                                            move |this, _event: &ClickEvent, _window, cx| {
-                                                let current = {
-                                                    let state = this.controller.state();
-                                                    let guard = state.lock();
-                                                    guard
-                                                        .goal_music_start_offsets
-                                                        .get(idx)
-                                                        .copied()
-                                                        .unwrap_or(0)
-                                                };
-                                                let new_val =
-                                                    (current + 1_000).min(MAX_STADIUM_WINDOW_MS);
-                                                if let Err(err) = this
-                                                    .controller
-                                                    .set_goal_music_start_offset(idx, new_val)
-                                                {
-                                                    this.status_text = format!("{err:#}").into();
-                                                } else {
-                                                    this.refresh_status();
-                                                }
-                                                cx.notify();
-                                            }
-                                        })),
-                                ),
+                                .when(selected_index == Some(idx), |row| {
+                                    let track_path = entry.path.clone();
+                                    row.child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_1()
+                                            .child(
+                                                Input::new(&self.goal_offset_input)
+                                                    .w(px(72.0)),
+                                            )
+                                            .child(
+                                                Button::new(("goal-offset-apply-row", idx))
+                                                    .ghost()
+                                                    .label("Set")
+                                                    .on_click(cx.listener(
+                                                        move |this, _event: &ClickEvent, _window, cx| {
+                                                            let raw = this
+                                                                .goal_offset_input
+                                                                .read(cx)
+                                                                .value()
+                                                                .to_string();
+                                                            if let Some(mut ms) =
+                                                                Self::parse_mmss_to_ms(&raw)
+                                                            {
+                                                                let max_ms = this
+                                                                    .get_audio_duration_ms(
+                                                                        track_path
+                                                                            .to_str()
+                                                                            .unwrap_or(""),
+                                                                    )
+                                                                    .unwrap_or(0);
+                                                                if max_ms > 0 && ms > max_ms {
+                                                                    ms = max_ms;
+                                                                }
+                                                                if let Err(err) = this
+                                                                    .controller
+                                                                    .set_goal_music_start_offset(idx, ms)
+                                                                {
+                                                                    this.status_text =
+                                                                        format!("{err:#}").into();
+                                                                } else {
+                                                                    this.refresh_status();
+                                                                }
+                                                            }
+                                                            cx.notify();
+                                                        },
+                                                    )),
+                                            ),
+                                    )
+                                }),
                         )
                         .child(
                             Button::new(("music-preview", idx))
@@ -1766,7 +2042,7 @@ impl MainView {
                     div()
                         .flex()
                         .items_center()
-                        .gap_1p5()
+                        .gap_2()
                         .child(
                             div()
                                 .text_sm()
@@ -1777,40 +2053,48 @@ impl MainView {
                                 )),
                         )
                         .child(
-                            Button::new("ambiance-offset-dec")
-                                .ghost()
-                                .label("−1s")
-                                .on_click(cx.listener(|this, _event: &ClickEvent, _window, cx| {
-                                    let current =
-                                        this.controller.state().lock().ambiance_start_offset_ms;
-                                    let new_val = current.saturating_sub(1_000);
-                                    if let Err(err) =
-                                        this.controller.set_ambiance_start_offset_ms(new_val)
-                                    {
-                                        this.status_text = format!("{err:#}").into();
-                                    } else {
-                                        this.refresh_status();
-                                    }
-                                    cx.notify();
-                                })),
-                        )
-                        .child(
-                            Button::new("ambiance-offset-inc")
-                                .ghost()
-                                .label("+1s")
-                                .on_click(cx.listener(|this, _event: &ClickEvent, _window, cx| {
-                                    let current =
-                                        this.controller.state().lock().ambiance_start_offset_ms;
-                                    let new_val = (current + 1_000).min(MAX_STADIUM_WINDOW_MS);
-                                    if let Err(err) =
-                                        this.controller.set_ambiance_start_offset_ms(new_val)
-                                    {
-                                        this.status_text = format!("{err:#}").into();
-                                    } else {
-                                        this.refresh_status();
-                                    }
-                                    cx.notify();
-                                })),
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .child(
+                                    Input::new(&self.ambiance_offset_input)
+                                        .w(px(72.0)),
+                                )
+                                .child(
+                                    Button::new("ambiance-offset-apply")
+                                        .ghost()
+                                        .label("Set")
+                                        .on_click(cx.listener(
+                                            move |this, _event: &ClickEvent, _window, cx| {
+                                                let raw = this
+                                                    .ambiance_offset_input
+                                                    .read(cx)
+                                                    .value()
+                                                    .to_string();
+                                                if let Some(mut ms) =
+                                                    Self::parse_mmss_to_ms(&raw)
+                                                {
+                                                    let max_ms = this
+                                                        .get_audio_duration_ms(&path)
+                                                        .unwrap_or(0);
+                                                    if max_ms > 0 && ms > max_ms {
+                                                        ms = max_ms;
+                                                    }
+                                                    if let Err(err) = this
+                                                        .controller
+                                                        .set_ambiance_start_offset_ms(ms)
+                                                    {
+                                                        this.status_text =
+                                                            format!("{err:#}").into();
+                                                    } else {
+                                                        this.refresh_status();
+                                                    }
+                                                }
+                                                cx.notify();
+                                            },
+                                        )),
+                                ),
                         ),
                 )
                 .child(
@@ -1883,6 +2167,30 @@ impl MainView {
         format!("{}:{:02}", minutes, secs)
     }
 
+    fn parse_mmss_to_ms(input: &str) -> Option<u64> {
+        let trimmed = input.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+
+        let parts: Vec<_> = trimmed.split(':').collect();
+        if parts.len() == 1 {
+            let secs: u64 = parts[0].parse().ok()?;
+            return Some(secs.saturating_mul(1_000));
+        }
+
+        if parts.len() == 2 {
+            let mins: u64 = parts[0].parse().ok()?;
+            let secs: u64 = parts[1].parse().ok()?;
+            if secs >= 60 {
+                return None;
+            }
+            return Some(mins.saturating_mul(60_000).saturating_add(secs.saturating_mul(1_000)));
+        }
+
+        None
+    }
+
     fn render_music_inspector_panel(
         &mut self,
         cx: &mut Context<Self>,
@@ -1903,6 +2211,31 @@ impl MainView {
                 .unwrap_or_else(|| "Not set".to_string());
             let location = entry.path.display().to_string();
 
+            let (offset_ms, track_duration_ms) = if let Some(idx) = selected_index {
+                let state = self.controller.state();
+                let guard = state.lock();
+                let offset_ms = guard
+                    .goal_music_start_offsets
+                    .get(idx)
+                    .copied()
+                    .unwrap_or(0);
+                let duration_ms = self
+                    .get_audio_duration_ms(entry.path.to_str().unwrap_or(""));
+                (offset_ms, duration_ms)
+            } else {
+                (0, None)
+            };
+
+            let offset_label = Self::format_time_mmss(offset_ms);
+            let duration_label = if let Some(ms) = track_duration_ms {
+                Self::format_time_mmss(ms)
+            } else {
+                "?:??".to_string()
+            };
+
+            let track_path = entry.path.clone();
+            let idx_opt = selected_index;
+
             div()
                 .flex()
                 .flex_col()
@@ -1919,6 +2252,66 @@ impl MainView {
                         .text_sm()
                         .text_color(cx.theme().muted_foreground)
                         .child(format!("Location: {}", location)),
+                )
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(format!("Track duration: {}", duration_label)),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(format!("Start offset: {}", offset_label)),
+                        )
+                        .child(
+                            Input::new(&self.goal_offset_input)
+                                .w(px(72.0)),
+                        )
+                        .child(
+                            Button::new("goal-offset-apply")
+                                .ghost()
+                                .label("Set")
+                                .on_click(cx.listener(
+                                    move |this, _event: &ClickEvent, _window, cx| {
+                                        if let Some(idx) = idx_opt {
+                                            let raw = this
+                                                .goal_offset_input
+                                                .read(cx)
+                                                .value()
+                                                .to_string();
+                                            if let Some(mut ms) = Self::parse_mmss_to_ms(&raw) {
+                                                let max_by_track = this
+                                                    .get_audio_duration_ms(
+                                                        track_path.to_str().unwrap_or(""),
+                                                    )
+                                                    .unwrap_or(MAX_STADIUM_WINDOW_MS);
+                                                let max_ms = max_by_track
+                                                    .min(MAX_STADIUM_WINDOW_MS);
+                                                if ms > max_ms {
+                                                    ms = max_ms;
+                                                }
+                                                if let Err(err) = this
+                                                    .controller
+                                                    .set_goal_music_start_offset(idx, ms)
+                                                {
+                                                    this.status_text =
+                                                        format!("{err:#}").into();
+                                                } else {
+                                                    this.refresh_status();
+                                                }
+                                            }
+                                        }
+                                        cx.notify();
+                                    },
+                                )),
+                        ),
                 )
         } else {
             div()
@@ -2136,77 +2529,112 @@ impl MainView {
     }
 
     fn render_team_card(
-        &mut self,
+        &self,
         cx: &mut Context<Self>,
         team_key: &str,
-        display_name: &str,
+        team_name: &str,
         is_selected: bool,
         idx: usize,
         league: &str,
-    ) -> AnyElement {
-        let league_name = league.to_string();
-        let team_key_owned = team_key.to_string();
-        let display = display_name.to_string();
+    ) -> impl IntoElement {
+        let handle_click = cx.listener({
+            let key = team_key.to_string();
+            let league = league.to_string();
+            move |this, _event: &MouseDownEvent, _window, cx| {
+                if is_selected {
+                    if let Err(err) = this.controller.clear_team_selection() {
+                        this.status_text = format!("{err:#}").into();
+                    }
+                } else {
+                    if let Err(err) = this.controller.select_team(&league, &key) {
+                        this.status_text = format!("{err:#}").into();
+                    }
+                }
+                this.refresh_status();
+                cx.notify();
+            }
+        });
 
-        Button::new(("team-card", idx))
-            .ghost()
-            .selected(is_selected)
+        div()
+            .border_1()
+            .border_color(if is_selected {
+                cx.theme().accent
+            } else {
+                cx.theme().border
+            })
+            .rounded_lg()
+            .p_3()
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap_2()
+            .cursor_pointer()
+            .on_mouse_down(MouseButton::Left, handle_click)
+            .child(self.render_team_logo(team_key, league, 64.0, cx))
             .child(
                 div()
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .p_3()
-                    .rounded_lg()
-                    .bg(cx.theme().list)
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child(self.render_team_logo(&team_key_owned, &league_name, 48.0, cx)),
-                    )
-                    .child(
-                        div()
-                            .text_sm()
-                            .font_semibold()
-                            .text_color(cx.theme().foreground)
-                            .child(display),
-                    ),
+                    .text_sm()
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .text_color(cx.theme().foreground)
+                    .child(team_name.to_string()),
             )
-            .on_click(cx.listener(move |this, _event: &ClickEvent, _window, cx| {
-                if let Err(err) = this.controller.select_team(&league_name, &team_key_owned) {
-                    this.status_text = format!("{err:#}").into();
-                } else {
-                    this.refresh_status();
-                }
-                cx.notify();
-            }))
-            .into_any_element()
+            .when(is_selected, |this| {
+                this.child(
+                    div()
+                        .w(px(6.0))
+                        .h(px(6.0))
+                        .rounded_full()
+                        .bg(cx.theme().accent)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(div().text_xs().text_color(gpui::white()).child("✓")),
+                )
+            })
     }
 
-    fn render_add_team_placeholder(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        Button::new("add-team-placeholder")
-            .ghost()
+    fn render_add_team_placeholder(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .border_1()
+            .border_dashed()
+            .border_color(cx.theme().border)
+            .rounded_lg()
+            .p_3()
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap_2()
+            .cursor_pointer()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _event: &MouseDownEvent, _window, cx| {
+                    this.add_team_form.expanded = true;
+                    cx.notify();
+                }),
+            )
             .child(
                 div()
+                    .w(px(12.0))
+                    .h(px(12.0))
+                    .rounded_full()
+                    .bg(cx.theme().muted)
                     .flex()
-                    .flex_col()
                     .items_center()
                     .justify_center()
-                    .p_3()
-                    .rounded_lg()
-                    .border_1()
-                    .border_color(cx.theme().border)
+                    .child(
+                        div()
+                            .text_2xl()
+                            .text_color(cx.theme().muted_foreground)
+                            .child("+"),
+                    ),
+            )
+            .child(
+                div()
                     .text_sm()
                     .text_color(cx.theme().muted_foreground)
-                    .child("➕ Add Custom Team"),
+                    .child("Add Custom Team"),
             )
-            .on_click(cx.listener(|this, _event: &ClickEvent, _window, cx| {
-                this.add_team_form.expanded = true;
-                cx.notify();
-            }))
-            .into_any_element()
     }
 
     fn submit_team_form(
@@ -3546,6 +3974,21 @@ impl MainView {
         }
     }
 
+    fn stadium_intensity_value(
+        &self,
+        slider: &Entity<SliderState>,
+        cx: &mut Context<Self>,
+    ) -> f32 {
+        let value = slider.read(cx).value().start();
+        if value.is_nan() {
+            let state = self.controller.state();
+            let guard = state.lock();
+            guard.stadium_intensity * 100.0
+        } else {
+            value
+        }
+    }
+
     fn ocr_threshold_value(&self, slider: &Entity<SliderState>, cx: &mut Context<Self>) -> f32 {
         let value = slider.read(cx).value().start();
         if value.is_nan() {
@@ -3696,7 +4139,7 @@ impl MainView {
         }
 
         self.stop_music_preview();
-        // Apply stadium preprocessing for preview if enabled
+        // Apply offset/window trimming, with optional stadium preprocessing
         let processed_path = {
             let state = self.controller.state();
             let guard = state.lock();
@@ -3707,14 +4150,20 @@ impl MainView {
                 .and_then(|idx| guard.goal_music_start_offsets.get(idx).copied())
                 .unwrap_or(0);
 
-            if stadium_enabled {
-                ensure_stadium_wav_for_window(
-                    path,
-                    start_offset_ms,
-                    music_length_ms,
-                    StadiumProfile::GoalMusic,
-                )
-                .unwrap_or_else(|_| path.to_path_buf())
+            if music_length_ms > 0 {
+                if stadium_enabled {
+                    ensure_stadium_wav_for_window(
+                        path,
+                        start_offset_ms,
+                        music_length_ms,
+                        StadiumProfile::GoalMusic,
+                        guard.stadium_intensity,
+                    )
+                    .unwrap_or_else(|_| path.to_path_buf())
+                } else {
+                    ensure_windowed_wav_for_offset(path, start_offset_ms, music_length_ms)
+                        .unwrap_or_else(|_| path.to_path_buf())
+                }
             } else {
                 path.to_path_buf()
             }
@@ -3741,7 +4190,7 @@ impl MainView {
         }
 
         self.stop_ambiance_preview();
-        // Apply stadium preprocessing for ambiance preview if enabled
+        // Apply offset/window trimming, with optional stadium preprocessing for ambiance
         let processed_path = {
             let state = self.controller.state();
             let guard = state.lock();
@@ -3749,14 +4198,20 @@ impl MainView {
             let start_offset_ms = guard.ambiance_start_offset_ms;
             let window_ms = guard.ambiance_length_ms;
 
-            if stadium_enabled {
-                ensure_stadium_wav_for_window(
-                    path,
-                    start_offset_ms,
-                    window_ms,
-                    StadiumProfile::Ambiance,
-                )
-                .unwrap_or_else(|_| path.to_path_buf())
+            if window_ms > 0 {
+                if stadium_enabled {
+                    ensure_stadium_wav_for_window(
+                        path,
+                        start_offset_ms,
+                        window_ms,
+                        StadiumProfile::Ambiance,
+                        guard.stadium_intensity,
+                    )
+                    .unwrap_or_else(|_| path.to_path_buf())
+                } else {
+                    ensure_windowed_wav_for_offset(path, start_offset_ms, window_ms)
+                        .unwrap_or_else(|_| path.to_path_buf())
+                }
             } else {
                 path.to_path_buf()
             }
@@ -4289,55 +4744,139 @@ impl MainView {
     }
 
     fn render_sidebar(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
-        let tabs = AppTab::ALL;
+        let state = self.controller.state();
+        let guard = state.lock();
+        let process_state = guard.process_state;
+        let selected_team = guard.selected_team.clone();
+        drop(guard);
 
-        let nav_items = tabs.iter().enumerate().map(|(idx, tab)| {
-            let is_active = self.active_tab == *tab;
-            let icon = tab.icon();
-            let label = tab.title();
+        let toggle_shortcut = self
+            .hotkey_config
+            .get(ActionId::ToggleMonitoring)
+            .map(|kb| format!(" ({})", kb.format()))
+            .unwrap_or_default();
 
-            Button::new(("sidebar-tab", idx))
-                .ghost()
-                .selected(is_active)
+        let control_button = if process_state.is_running() {
+            Button::new("stop-detection")
+                .text_color(gpui::white())
+                .bg(gpui::rgb(0x059669))
+                .label(format!("Stop Monitoring{}", toggle_shortcut))
                 .w_full()
-                .justify_start()
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .child(div().text_lg().child(icon))
-                        .child(div().text_sm().font_semibold().child(label)),
-                )
-                .on_click(cx.listener({
-                    let tab = *tab;
-                    move |this, _event: &ClickEvent, _window, cx| {
-                        this.active_tab = tab;
-                        cx.notify();
+                .h(px(40.0))
+                .on_click(cx.listener(|this, _event: &ClickEvent, _window, _cx| {
+                    if let Err(err) = this.controller.stop_monitoring() {
+                        this.status_text = format!("{err:#}").into();
+                    } else {
+                        this.refresh_status();
                     }
                 }))
-                .into_any_element()
-        });
+        } else {
+            Button::new("start-detection")
+                .text_color(gpui::white())
+                .bg(gpui::rgb(0x059669))
+                .label(format!("Start Monitoring{}", toggle_shortcut))
+                .w_full()
+                .h(px(40.0))
+                .on_click(cx.listener(|this, _event: &ClickEvent, _window, _cx| {
+                    if let Err(err) = this.controller.start_monitoring() {
+                        this.status_text = format!("{err:#}").into();
+                    } else {
+                        this.refresh_status();
+                    }
+                }))
+        };
+
+        let team_summary = selected_team
+            .map(|team| format!("Watching {}", team.display_name))
+            .unwrap_or_else(|| "Watching any team".to_string());
 
         div()
-            .w(px(260.0))
-            .h_full()
-            .bg(cx.theme().sidebar)
-            .border_r_1()
-            .border_color(cx.theme().border)
             .flex()
             .flex_col()
             .gap_4()
-            .p_4()
+            .p_5()
+            .bg(cx.theme().sidebar)
+            .text_color(cx.theme().sidebar_foreground)
+            .min_w(px(240.0))
+            .max_w(px(320.0))
+            .flex_shrink()
+            .h_full()
             .child(
                 div()
                     .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(self.render_png_icon("assets/icons/waveform.png", 20.0, "⚽"))
-                    .child(div().text_sm().font_semibold().child("FM Goal Music")),
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                if let Some(image) =
+                                    self.get_embedded_png("assets/fmgoalmusic_logo.png")
+                                {
+                                    img(image)
+                                        .w(px(24.0))
+                                        .h(px(24.0))
+                                        .rounded_full()
+                                        .object_fit(ObjectFit::Contain)
+                                        .into_any()
+                                } else {
+                                    div().text_lg().child("🎵").into_any()
+                                },
+                            )
+                            .child(div().text_lg().font_black().child("FM Goal Musics")),
+                    )
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(cx.theme().muted_foreground)
+                            .child("Monitoring: Monitor 1"),
+                    ),
             )
-            .child(div().flex().flex_col().gap_1().children(nav_items))
+            .child(control_button)
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .children(AppTab::ALL.iter().enumerate().map(|(idx, tab)| {
+                        let tab_value = *tab;
+                        Button::new(("sidebar-tab", idx))
+                            .ghost()
+                            .selected(self.active_tab == tab_value)
+                            .px_3()
+                            .py_3()
+                            .h(px(40.0))
+                            .w_full()
+                            .justify_start()
+                            .when(self.active_tab == tab_value, |b| b.bg(gpui::rgb(0x252525)))
+                            .on_click(cx.listener(
+                                move |this, _event: &ClickEvent, _window, _cx| {
+                                    this.active_tab = tab_value;
+                                },
+                            ))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_3()
+                                    .child(self.render_tab_icon(tab_value))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap_0()
+                                            .child(
+                                                div()
+                                                    .text_sm()
+                                                    .font_semibold()
+                                                    .child(tab_value.title()),
+                                            ),
+                                    ),
+                            )
+                    })),
+            )
     }
 
     fn render_footer(&self, cx: &mut Context<Self>) -> impl IntoElement {
