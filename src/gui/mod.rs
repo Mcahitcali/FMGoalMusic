@@ -24,6 +24,17 @@ fn register_keybindings(cx: &mut App) {
     for (action_id, keybinding) in &config.bindings {
         let keystroke = keybinding.to_keystroke();
 
+        // Skip binding keys without modifiers that are used for text input
+        // (space, delete, backspace, etc.) to allow them to work in input fields
+        let has_modifiers = keybinding.ctrl_cmd || keybinding.shift || keybinding.alt;
+        let is_text_input_key = keybinding.key == "space" || keybinding.key == "delete" || keybinding.key == "backspace";
+
+        if is_text_input_key && !has_modifiers {
+            // Don't bind this key globally - let components handle it
+            tracing::debug!("Skipping global binding for text input key: {}", keybinding.key);
+            continue;
+        }
+
         match action_id {
             ActionId::ToggleMonitoring => {
                 cx.bind_keys([KeyBinding::new(

@@ -11,6 +11,9 @@ pub use crate::config::SelectedTeam;
 // Import Language for i18n support
 pub use crate::detection::i18n::Language;
 
+// Import StadiumPreset for audio processing
+use crate::stadium_audio::StadiumPreset;
+
 /// Music entry with file path and optional keyboard shortcut
 #[derive(Clone, Debug)]
 pub struct MusicEntry {
@@ -27,6 +30,8 @@ pub struct AppState {
     pub selected_music_index: Option<usize>,
     pub goal_music_indices: Vec<usize>,
     pub last_played_music_index: Option<usize>,
+    /// Per-track start offsets for goal music (milliseconds), indexed by music_list
+    pub goal_music_start_offsets: Vec<u64>,
 
     // Detection process
     pub process_state: ProcessState,
@@ -51,6 +56,11 @@ pub struct AppState {
     pub ambiance_enabled: bool,
     pub music_length_ms: u64,
     pub ambiance_length_ms: u64,
+    /// Global stadium effect toggle
+    pub stadium_effect_enabled: bool,
+    pub stadium_intensity: f32,
+    /// Ambiance start offset in milliseconds
+    pub ambiance_start_offset_ms: u64,
 
     // Update checker
     pub auto_check_updates: bool,
@@ -64,6 +74,9 @@ pub struct AppState {
     // Internationalization
     pub selected_language: Language,
     pub custom_goal_phrases: Vec<String>,
+
+    // Stadium audio preset
+    pub stadium_preset: StadiumPreset,
 }
 
 impl Default for AppState {
@@ -73,6 +86,7 @@ impl Default for AppState {
             selected_music_index: None,
             goal_music_indices: Vec::new(),
             last_played_music_index: None,
+            goal_music_start_offsets: Vec::new(),
             process_state: ProcessState::Stopped,
             detection_count: 0,
             status_message: "Ready".to_string(),
@@ -87,6 +101,9 @@ impl Default for AppState {
             ambiance_enabled: true,
             music_length_ms: 20_000,    // 20 seconds
             ambiance_length_ms: 20_000, // 20 seconds
+            stadium_effect_enabled: false,
+            stadium_intensity: 1.0,
+            ambiance_start_offset_ms: 0,
             auto_check_updates: true,
             skipped_version: None,
             selected_monitor_index: 0, // Primary monitor
@@ -94,6 +111,7 @@ impl Default for AppState {
             preview_generation: 0,
             selected_language: Language::English,
             custom_goal_phrases: Vec::new(),
+            stadium_preset: StadiumPreset::BigArena,
         }
     }
 }
@@ -281,6 +299,16 @@ impl AppState {
             }
         }
         deduped
+    }
+
+    /// Ensure the per-track start offsets vector matches the current music list size.
+    pub fn sync_goal_music_start_offsets(&mut self) {
+        let len = self.music_list.len();
+        if self.goal_music_start_offsets.len() < len {
+            self.goal_music_start_offsets.resize(len, 0);
+        } else if self.goal_music_start_offsets.len() > len {
+            self.goal_music_start_offsets.truncate(len);
+        }
     }
 
     /// Check if detection can be started

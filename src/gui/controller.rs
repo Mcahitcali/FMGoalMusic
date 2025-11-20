@@ -1,5 +1,5 @@
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -19,6 +19,12 @@ use crate::detection::i18n::{I18nPhrases, Language};
 use crate::ocr::text_extraction;
 use crate::ocr::OcrManager;
 use crate::slug::slugify;
+use crate::stadium_audio::{
+    ensure_stadium_wav_for_window,
+    ensure_windowed_wav_for_offset,
+    StadiumProfile,
+    MAX_STADIUM_WINDOW_MS,
+};
 use crate::state::{AppState, MusicEntry, ProcessState};
 use crate::team_matcher::TeamMatcher;
 use crate::teams::{Team, TeamDatabase};
@@ -31,6 +37,13 @@ use xcap::Monitor;
 pub struct MonitorSummary {
     pub index: usize,
     pub label: String,
+}
+
+fn format_time_mmss(ms: u64) -> String {
+    let seconds = ms / 1_000;
+    let minutes = seconds / 60;
+    let secs = seconds % 60;
+    format!("{}:{:02}", minutes, secs)
 }
 
 const DEFAULT_BENCH_FRAMES: usize = 500;
@@ -70,6 +83,80 @@ impl GuiController {
                 detection_cmd_tx: Mutex::new(None),
             }),
         })
+    }
+
+    pub fn set_goal_music_start_offset(&self, index: usize, offset_ms: u64) -> Result<()> {
+        {
+            let mut state = self.inner.state.lock();
+            if index >= state.music_list.len() {
+                return Ok(());
+            }
+            state.sync_goal_music_start_offsets();
+            if let Some(slot) = state.goal_music_start_offsets.get_mut(index) {
+                *slot = offset_ms;
+            }
+            state.status_message = format!(
+                "Track #{} start offset set to {}",
+                index + 1,
+                format_time_mmss(offset_ms)
+            );
+        }
+
+        self.save_config()
+    }
+
+    pub fn set_ambiance_start_offset_ms(&self, offset_ms: u64) -> Result<()> {
+        {
+            let mut state = self.inner.state.lock();
+            state.ambiance_start_offset_ms = offset_ms;
+            state.status_message = format!(
+                "Ambiance start offset set to {}",
+                format_time_mmss(state.ambiance_start_offset_ms)
+            );
+        }
+        self.save_config()
+    }
+
+    pub fn set_stadium_intensity(&self, intensity: f32) -> Result<()> {
+        {
+            let mut state = self.inner.state.lock();
+            let clamped = intensity.clamp(0.0, 2.0);
+            state.stadium_intensity = clamped;
+            state.status_message = format!(
+                "Stadium intensity set to {}%",
+                (clamped * 100.0).round()
+            );
+        }
+        self.save_config()
+    }
+
+    pub fn set_stadium_effect_enabled(&self, enabled: bool) -> Result<()> {
+        {
+            let mut state = self.inner.state.lock();
+            state.stadium_effect_enabled = enabled;
+            state.status_message = if enabled {
+                "Stadium effect enabled".to_string()
+            } else {
+                "Stadium effect disabled".to_string()
+            };
+        }
+        self.save_config()
+    }
+
+    pub fn set_stadium_preset(&self, preset: crate::stadium_audio::StadiumPreset) -> Result<()> {
+        {
+            let mut state = self.inner.state.lock();
+            state.stadium_preset = preset;
+            state.status_message = format!("Stadium preset set to {}", preset.display_name());
+        }
+        self.save_config()
+    }
+
+    pub fn get_all_stadium_presets() -> Vec<(crate::stadium_audio::StadiumPreset, String)> {
+        crate::stadium_audio::StadiumPreset::all()
+            .into_iter()
+            .map(|p| (p, p.display_name().to_string()))
+            .collect()
     }
 
     pub fn state(&self) -> Arc<Mutex<AppState>> {
@@ -227,6 +314,7 @@ impl GuiController {
                 path: final_path,
                 shortcut: None,
             });
+            state.goal_music_start_offsets.push(0);
             state.selected_music_index = Some(state.music_list.len().saturating_sub(1));
             state.status_message = "Music file added".to_string();
         }
@@ -240,6 +328,9 @@ impl GuiController {
             let mut state = self.inner.state.lock();
             if index < state.music_list.len() {
                 state.music_list.remove(index);
+                if index < state.goal_music_start_offsets.len() {
+                    state.goal_music_start_offsets.remove(index);
+                }
                 if state.selected_music_index == Some(index) {
                     state.selected_music_index = None;
                 } else if let Some(sel) = state.selected_music_index {
@@ -382,6 +473,8 @@ impl GuiController {
         let team = Team {
             display_name: team_name.clone(),
             variations,
+            is_custom: true,      // Mark as user-created team
+            is_modified: false,   // Not applicable for new custom teams
         };
 
         db.add_team(league_name.clone(), team_key.clone(), team)
@@ -461,6 +554,228 @@ impl GuiController {
         Ok(())
     }
 
+    /// Update an existing team (edit functionality)
+    pub fn update_team(
+        &self,
+        league_name: String,
+        old_team_key: String,
+        new_team_name: String,
+        new_variations: Vec<String>,
+        new_logo_path: Option<PathBuf>,
+    ) -> Result<()> {
+        let mut guard = self.inner.team_database.lock();
+        let db = guard
+            .as_mut()
+            .ok_or_else(|| anyhow!("team database not available"))?;
+
+        // Get the current team to check if it's custom or modified
+        let current_team = db
+            .find_team(&league_name, &old_team_key)
+            .ok_or_else(|| anyhow!("Team not found"))?;
+
+        let new_team_key = slugify(&new_team_name);
+
+        // Create updated team, preserving or setting the appropriate flags
+        let updated_team = Team {
+            display_name: new_team_name.clone(),
+            variations: new_variations,
+            is_custom: current_team.is_custom,
+            is_modified: if current_team.is_custom {
+                false // Custom teams can't be "modified"
+            } else {
+                true  // Built-in teams become modified when edited
+            },
+        };
+
+        // Update the team in database
+        db.update_team(&league_name, &old_team_key, updated_team, &new_team_key)
+            .map_err(|e| anyhow!(e))?;
+
+        // Handle logo updates
+        if let Some(path) = new_logo_path {
+            // Save new logo
+            self.save_team_logo(&league_name, &new_team_key, &path)?;
+        } else if old_team_key != new_team_key {
+            // Team name changed - rename existing logo if it exists
+            self.rename_team_logo(&league_name, &old_team_key, &new_team_key)?;
+        }
+
+        // Save database
+        db.save()
+            .map_err(|err| anyhow!("failed to save team database: {err}"))?;
+
+        // Update selected team if we just edited the currently selected team
+        {
+            let mut state = self.inner.state.lock();
+            if let Some(ref selected) = state.selected_team {
+                if selected.league == league_name && selected.team_key == old_team_key {
+                    state.selected_team = Some(SelectedTeam {
+                        league: league_name.clone(),
+                        team_key: new_team_key.clone(),
+                        display_name: new_team_name.clone(),
+                    });
+                }
+            }
+            state.status_message = format!("Updated team: {}", new_team_name);
+        }
+
+        self.save_config()?;
+        Ok(())
+    }
+
+    /// Delete a custom team
+    pub fn delete_team(&self, league_name: String, team_key: String) -> Result<()> {
+        let mut guard = self.inner.team_database.lock();
+        let db = guard
+            .as_mut()
+            .ok_or_else(|| anyhow!("team database not available"))?;
+
+        // Remove team (this will fail if it's not custom)
+        db.remove_team(&league_name, &team_key)
+            .map_err(|e| anyhow!(e))?;
+
+        // Delete logo if exists
+        self.delete_team_logo(&league_name, &team_key)?;
+
+        // Save database
+        db.save()
+            .map_err(|err| anyhow!("failed to save team database: {err}"))?;
+
+        // Clear selection if we just deleted the currently selected team
+        {
+            let mut state = self.inner.state.lock();
+            if let Some(ref selected) = state.selected_team {
+                if selected.league == league_name && selected.team_key == team_key {
+                    state.selected_team = None;
+                }
+            }
+            state.status_message = format!("Deleted custom team");
+        }
+
+        self.save_config()?;
+        Ok(())
+    }
+
+    /// Restore a modified built-in team to its default state
+    pub fn restore_team(&self, league_name: String, team_key: String) -> Result<()> {
+        let mut guard = self.inner.team_database.lock();
+        let db = guard
+            .as_mut()
+            .ok_or_else(|| anyhow!("team database not available"))?;
+
+        // Restore to default and get the final key under which the team is stored.
+        let final_key = db
+            .restore_team_to_default(&league_name, &team_key)
+            .map_err(|e| anyhow!(e))?;
+
+        // Preserve any existing custom logo file by renaming it if the
+        // team's key changed during restore. This keeps the logo associated
+        // with the restored team instead of leaving it orphaned under the
+        // old key.
+        if final_key != team_key {
+            if let Err(err) = self.rename_team_logo(&league_name, &team_key, &final_key) {
+                tracing::error!(
+                    "[logo] Failed to rename logo when restoring team {} in {}: {err}",
+                    team_key,
+                    league_name
+                );
+            }
+        }
+
+        // Save database
+        db.save()
+            .map_err(|err| anyhow!("failed to save team database: {err}"))?;
+
+        // Update status
+        {
+            let mut state = self.inner.state.lock();
+            state.status_message = format!("Restored team to default");
+        }
+
+        Ok(())
+    }
+
+    /// Rename a team logo file when team name changes
+    fn rename_team_logo(
+        &self,
+        league_name: &str,
+        old_team_key: &str,
+        new_team_key: &str,
+    ) -> Result<()> {
+        let base_dir = config_dir()
+            .ok_or_else(|| anyhow!("Could not determine user config directory"))?
+            .join("FMGoalMusic")
+            .join("teams")
+            .join(league_name);
+
+        let old_path = base_dir.join(format!("{}.png", old_team_key));
+        let new_path = base_dir.join(format!("{}.png", new_team_key));
+
+        // Only rename if old logo exists
+        if old_path.exists() {
+            fs::rename(&old_path, &new_path).with_context(|| {
+                format!(
+                    "Failed to rename logo from {} to {}",
+                    old_path.display(),
+                    new_path.display()
+                )
+            })?;
+            info!(
+                "[logo] Renamed team logo: {} -> {}",
+                old_team_key, new_team_key
+            );
+        }
+
+        Ok(())
+    }
+
+    /// Delete a team logo file
+    fn delete_team_logo(&self, league_name: &str, team_key: &str) -> Result<()> {
+        let logo_path = config_dir()
+            .ok_or_else(|| anyhow!("Could not determine user config directory"))?
+            .join("FMGoalMusic")
+            .join("teams")
+            .join(league_name)
+            .join(format!("{}.png", team_key));
+
+        // Only delete if exists
+        if logo_path.exists() {
+            fs::remove_file(&logo_path).with_context(|| {
+                format!("Failed to delete logo: {}", logo_path.display())
+            })?;
+            info!("[logo] Deleted team logo: {}", team_key);
+        }
+
+        Ok(())
+    }
+
+    /// Check if a team is custom (user-created)
+    pub fn is_team_custom(&self, league_name: &str, team_key: &str) -> bool {
+        let guard = self.inner.team_database.lock();
+        guard
+            .as_ref()
+            .map(|db| db.is_team_custom(league_name, team_key))
+            .unwrap_or(false)
+    }
+
+    /// Check if a team is modified (built-in team that was edited)
+    pub fn is_team_modified(&self, league_name: &str, team_key: &str) -> bool {
+        let guard = self.inner.team_database.lock();
+        guard
+            .as_ref()
+            .map(|db| db.is_team_modified(league_name, team_key))
+            .unwrap_or(false)
+    }
+
+    /// Get team info (display name and variations) for a specific team
+    pub fn get_team_info(&self, league_name: &str, team_key: &str) -> Option<(String, Vec<String>)> {
+        let guard = self.inner.team_database.lock();
+        guard.as_ref().and_then(|db| {
+            db.find_team(league_name, team_key)
+                .map(|team| (team.display_name, team.variations))
+        })
+    }
+
     pub fn clear_team_selection(&self) -> Result<()> {
         {
             let mut state = self.inner.state.lock();
@@ -511,7 +826,7 @@ impl GuiController {
         self.shutdown_detection_runtime();
 
         let setup = {
-            let state = self.inner.state.lock();
+            let mut state = self.inner.state.lock();
             if state.process_state.is_running() {
                 drop(state);
                 self.set_status("Detection already running");
@@ -524,6 +839,9 @@ impl GuiController {
             state
                 .validate_music_selection()
                 .map_err(|err| anyhow!(err.to_string()))?;
+
+            // Ensure per-track offsets are in sync with the music list
+            state.sync_goal_music_start_offsets();
 
             let playlist_indices = state.goal_playlist_indices();
             if playlist_indices.is_empty() {
@@ -552,15 +870,62 @@ impl GuiController {
                 ambiance_enabled: state.ambiance_enabled,
                 music_length_ms: state.music_length_ms,
                 ambiance_length_ms: state.ambiance_length_ms,
+                stadium_effect_enabled: state.stadium_effect_enabled,
+                stadium_intensity: state.stadium_intensity,
+                goal_music_start_offsets: state.goal_music_start_offsets.clone(),
+                ambiance_start_offset_ms: state.ambiance_start_offset_ms,
                 custom_goal_phrases: state.custom_goal_phrases.clone(),
                 selected_language: state.selected_language,
             }
         };
 
         let mut music_bytes_list: Vec<Arc<Vec<u8>>> = Vec::new();
-        for entry in &setup.playlist_entries {
-            let bytes = match fs::read(&entry.path)
-                .with_context(|| format!("Failed to read audio {}", entry.path.display()))
+        for (pos, entry) in setup.playlist_entries.iter().enumerate() {
+            let mut src_path = entry.path.clone();
+
+            if let Some(&original_idx) = setup.playlist_indices.get(pos) {
+                let start_offset_ms = setup
+                    .goal_music_start_offsets
+                    .get(original_idx)
+                    .copied()
+                    .unwrap_or(0);
+                let window_ms = setup.music_length_ms;
+
+                if setup.stadium_effect_enabled {
+                    match ensure_stadium_wav_for_window(
+                        &entry.path,
+                        start_offset_ms,
+                        window_ms,
+                        StadiumProfile::GoalMusic,
+                        setup.stadium_intensity,
+                    ) {
+                        Ok(processed_path) => {
+                            src_path = processed_path;
+                        }
+                        Err(err) => {
+                            warn!(
+                                "Stadium processing failed for '{}': {err}. Falling back to raw windowed audio.",
+                                entry.path.display()
+                            );
+                        }
+                    }
+                } else if window_ms > 0 {
+                    match ensure_windowed_wav_for_offset(&entry.path, start_offset_ms, window_ms) {
+                        Ok(windowed_path) => {
+                            src_path = windowed_path;
+                        }
+                        Err(err) => {
+                            warn!(
+                                "Windowing failed for '{}': {err}. Falling back to raw audio.",
+                                entry.path.display()
+                            );
+                        }
+                    }
+                }
+            }
+
+            let bytes = match fs::read(&src_path)
+                .with_context(|| format!("Failed to read audio {}", src_path.display()))
             {
                 Ok(bytes) => bytes,
                 Err(err) => {
@@ -572,8 +937,48 @@ impl GuiController {
         }
 
         let ambiance_bytes = if setup.ambiance_enabled {
-            if let Some(ref path) = setup.ambiance_path {
-                match fs::read(path).with_context(|| format!("Failed to read ambiance {}", path)) {
+            if let Some(ref path_str) = setup.ambiance_path {
+                let mut src_path = PathBuf::from(path_str);
+
+                if setup.stadium_effect_enabled {
+                    match ensure_stadium_wav_for_window(
+                        Path::new(path_str),
+                        setup.ambiance_start_offset_ms,
+                        setup.ambiance_length_ms,
+                        StadiumProfile::Ambiance,
+                        setup.stadium_intensity,
+                    ) {
+                        Ok(processed_path) => {
+                            src_path = processed_path;
+                        }
+                        Err(err) => {
+                            warn!(
+                                "Stadium processing failed for ambiance '{}': {err}. Falling back to raw windowed audio.",
+                                path_str
+                            );
+                        }
+                    }
+                } else if setup.ambiance_length_ms > 0 {
+                    match ensure_windowed_wav_for_offset(
+                        Path::new(path_str),
+                        setup.ambiance_start_offset_ms,
+                        setup.ambiance_length_ms,
+                    ) {
+                        Ok(windowed_path) => {
+                            src_path = windowed_path;
+                        }
+                        Err(err) => {
+                            warn!(
+                                "Windowing failed for ambiance '{}': {err}. Falling back to raw audio.",
+                                path_str
+                            );
+                        }
+                    }
+                }
+
+                match fs::read(&src_path)
+                    .with_context(|| format!("Failed to read ambiance {}", src_path.display()))
+                {
                     Ok(bytes) => Some(Arc::new(bytes)),
                     Err(err) => {
                         self.mark_start_failure(format!("{err:#}"));
@@ -919,18 +1324,23 @@ impl GuiController {
                 .collect(),
             selected_music_index: state.selected_music_index,
             goal_music_indices: state.goal_music_indices.clone(),
+            goal_music_start_offsets: state.goal_music_start_offsets.clone(),
             goal_ambiance_path: state.goal_ambiance_path.clone(),
             ambiance_enabled: state.ambiance_enabled,
             music_volume: state.music_volume,
             ambiance_volume: state.ambiance_volume,
             music_length_ms: state.music_length_ms,
             ambiance_length_ms: state.ambiance_length_ms,
+            stadium_effect_enabled: state.stadium_effect_enabled,
+            stadium_intensity: state.stadium_intensity,
+            ambiance_start_offset_ms: state.ambiance_start_offset_ms,
             selected_team: state.selected_team.clone(),
             auto_check_updates: state.auto_check_updates,
             skipped_version: state.skipped_version.clone(),
             selected_monitor_index: state.selected_monitor_index,
             selected_language: state.selected_language,
             custom_goal_phrases: state.custom_goal_phrases.clone(),
+            stadium_preset: state.stadium_preset,
         };
         drop(state);
 
@@ -958,18 +1368,24 @@ fn apply_config(state: &Arc<Mutex<AppState>>, config: &Config) {
     st.selected_music_index = config.selected_music_index;
     st.goal_music_indices = config.goal_music_indices.clone();
     st.last_played_music_index = None;
+    st.goal_music_start_offsets = config.goal_music_start_offsets.clone();
     st.goal_ambiance_path = config.goal_ambiance_path.clone();
     st.ambiance_enabled = config.ambiance_enabled;
     st.music_volume = config.music_volume;
     st.ambiance_volume = config.ambiance_volume;
     st.music_length_ms = config.music_length_ms;
     st.ambiance_length_ms = config.ambiance_length_ms;
+    st.stadium_effect_enabled = config.stadium_effect_enabled;
+    st.stadium_intensity = config.stadium_intensity;
+    st.ambiance_start_offset_ms = config.ambiance_start_offset_ms;
     st.selected_team = config.selected_team.clone();
     st.auto_check_updates = config.auto_check_updates;
     st.skipped_version = config.skipped_version.clone();
     st.selected_monitor_index = config.selected_monitor_index;
     st.selected_language = config.selected_language;
     st.custom_goal_phrases = config.custom_goal_phrases.clone();
+    st.stadium_preset = config.stadium_preset;
+    st.sync_goal_music_start_offsets();
     st.status_message = "Ready".to_string();
     st.process_state = ProcessState::Stopped;
     st.preview_image_path = None;
@@ -990,6 +1406,10 @@ struct DetectionSetup {
     ambiance_enabled: bool,
     music_length_ms: u64,
     ambiance_length_ms: u64,
+    stadium_effect_enabled: bool,
+    stadium_intensity: f32,
+    goal_music_start_offsets: Vec<u64>,
+    ambiance_start_offset_ms: u64,
     custom_goal_phrases: Vec<String>,
     selected_language: Language,
 }
@@ -1057,6 +1477,10 @@ fn run_detection_loop(
         ambiance_enabled,
         music_length_ms,
         ambiance_length_ms,
+        stadium_effect_enabled: _,
+        stadium_intensity: _,
+        goal_music_start_offsets: _,
+        ambiance_start_offset_ms: _,
         custom_goal_phrases,
         selected_language,
     } = setup;

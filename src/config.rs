@@ -7,12 +7,19 @@ use std::path::PathBuf;
 // Import Language for i18n support
 use crate::detection::i18n::Language;
 
+// Import StadiumPreset for audio processing
+use crate::stadium_audio::StadiumPreset;
+
 fn default_music_volume() -> f32 {
     1.0
 }
 
 fn default_ambiance_volume() -> f32 {
     0.6
+}
+
+fn default_stadium_intensity() -> f32 {
+    1.0
 }
 
 fn default_capture_region() -> [u32; 4] {
@@ -78,6 +85,11 @@ pub struct Config {
     #[serde(default)]
     pub goal_music_indices: Vec<usize>,
 
+    /// Per-track start offsets for goal music (milliseconds)
+    /// Indexed in parallel with `music_list`.
+    #[serde(default)]
+    pub goal_music_start_offsets: Vec<u64>,
+
     /// Path to goal ambiance sound
     #[serde(default)]
     pub goal_ambiance_path: Option<String>,
@@ -102,6 +114,17 @@ pub struct Config {
     #[serde(default = "default_ambiance_length")]
     pub ambiance_length_ms: u64,
 
+    /// Global stadium effect toggle
+    #[serde(default)]
+    pub stadium_effect_enabled: bool,
+
+    #[serde(default = "default_stadium_intensity")]
+    pub stadium_intensity: f32,
+
+    /// Ambiance start offset in milliseconds
+    #[serde(default)]
+    pub ambiance_start_offset_ms: u64,
+
     /// Selected team for conditional audio playback
     #[serde(default)]
     pub selected_team: Option<SelectedTeam>,
@@ -125,6 +148,10 @@ pub struct Config {
     /// Custom goal detection phrases added by the user
     #[serde(default)]
     pub custom_goal_phrases: Vec<String>,
+
+    /// Stadium audio preset selection
+    #[serde(default = "default_stadium_preset")]
+    pub stadium_preset: StadiumPreset,
 }
 
 fn default_ambiance_enabled() -> bool {
@@ -147,6 +174,10 @@ fn default_selected_language() -> Language {
     Language::English
 }
 
+fn default_stadium_preset() -> StadiumPreset {
+    StadiumPreset::BigArena // Good default for goal music
+}
+
 impl Default for Config {
     fn default() -> Self {
         Self {
@@ -158,18 +189,23 @@ impl Default for Config {
             music_list: Vec::new(),
             selected_music_index: None,
             goal_music_indices: Vec::new(),
+            goal_music_start_offsets: Vec::new(),
             goal_ambiance_path: None,
             ambiance_enabled: default_ambiance_enabled(),
             music_volume: default_music_volume(),
             ambiance_volume: default_ambiance_volume(),
             music_length_ms: default_music_length(),
             ambiance_length_ms: default_ambiance_length(),
+            stadium_effect_enabled: false,
+            stadium_intensity: default_stadium_intensity(),
+            ambiance_start_offset_ms: 0,
             selected_team: None,
             auto_check_updates: default_auto_check_updates(),
             skipped_version: None,
             selected_monitor_index: 0, // Primary monitor by default
             selected_language: default_selected_language(),
             custom_goal_phrases: Vec::new(),
+            stadium_preset: default_stadium_preset(),
         }
     }
 }
