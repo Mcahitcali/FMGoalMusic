@@ -249,13 +249,19 @@ impl TeamDatabase {
             .ok_or_else(|| format!("Team '{}' not found", team_key))?;
 
         if !team.is_custom {
-            return Err("Cannot delete built-in team. Only custom teams can be deleted.".to_string());
+            return Err(
+                "Cannot delete built-in team. Only custom teams can be deleted.".to_string(),
+            );
         }
 
         // Remove the team
         teams.remove(team_key);
 
-        tracing::info!("[teams] Removed custom team: {} from league: {}", team_key, league_name);
+        tracing::info!(
+            "[teams] Removed custom team: {} from league: {}",
+            team_key,
+            league_name
+        );
         Ok(())
     }
 
@@ -271,8 +277,8 @@ impl TeamDatabase {
         team_key: &str,
     ) -> Result<String, String> {
         // Load the embedded default database
-        let default_db = Self::load_embedded()
-            .map_err(|e| format!("Failed to load default database: {}", e))?;
+        let default_db =
+            Self::load_embedded().map_err(|e| format!("Failed to load default database: {}", e))?;
 
         // Get the current team from the user database
         let teams = self
@@ -307,18 +313,14 @@ impl TeamDatabase {
 
                 let target_name = normalize(&current_team.display_name);
 
-                let league_teams = default_db
-                    .get_teams(league_name)
-                    .ok_or_else(|| {
-                        format!("League '{}' not found in default database", league_name)
-                    })?;
+                let league_teams = default_db.get_teams(league_name).ok_or_else(|| {
+                    format!("League '{}' not found in default database", league_name)
+                })?;
 
                 league_teams
                     .into_iter()
                     .find(|(_, team)| normalize(&team.display_name) == target_name)
-                    .ok_or_else(|| {
-                        format!("Team '{}' not found in default database", team_key)
-                    })?
+                    .ok_or_else(|| format!("Team '{}' not found in default database", team_key))?
             };
 
         // Replace with default version (ensuring flags are reset)

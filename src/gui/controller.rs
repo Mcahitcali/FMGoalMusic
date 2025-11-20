@@ -20,9 +20,7 @@ use crate::ocr::text_extraction;
 use crate::ocr::OcrManager;
 use crate::slug::slugify;
 use crate::stadium_audio::{
-    ensure_stadium_wav_for_window,
-    ensure_windowed_wav_for_offset,
-    StadiumProfile,
+    ensure_stadium_wav_for_window, ensure_windowed_wav_for_offset, StadiumProfile,
     MAX_STADIUM_WINDOW_MS,
 };
 use crate::state::{AppState, MusicEntry, ProcessState};
@@ -122,10 +120,8 @@ impl GuiController {
             let mut state = self.inner.state.lock();
             let clamped = intensity.clamp(0.0, 2.0);
             state.stadium_intensity = clamped;
-            state.status_message = format!(
-                "Stadium intensity set to {}%",
-                (clamped * 100.0).round()
-            );
+            state.status_message =
+                format!("Stadium intensity set to {}%", (clamped * 100.0).round());
         }
         self.save_config()
     }
@@ -473,8 +469,8 @@ impl GuiController {
         let team = Team {
             display_name: team_name.clone(),
             variations,
-            is_custom: true,      // Mark as user-created team
-            is_modified: false,   // Not applicable for new custom teams
+            is_custom: true,    // Mark as user-created team
+            is_modified: false, // Not applicable for new custom teams
         };
 
         db.add_team(league_name.clone(), team_key.clone(), team)
@@ -583,7 +579,7 @@ impl GuiController {
             is_modified: if current_team.is_custom {
                 false // Custom teams can't be "modified"
             } else {
-                true  // Built-in teams become modified when edited
+                true // Built-in teams become modified when edited
             },
         };
 
@@ -740,9 +736,8 @@ impl GuiController {
 
         // Only delete if exists
         if logo_path.exists() {
-            fs::remove_file(&logo_path).with_context(|| {
-                format!("Failed to delete logo: {}", logo_path.display())
-            })?;
+            fs::remove_file(&logo_path)
+                .with_context(|| format!("Failed to delete logo: {}", logo_path.display()))?;
             info!("[logo] Deleted team logo: {}", team_key);
         }
 
@@ -768,7 +763,11 @@ impl GuiController {
     }
 
     /// Get team info (display name and variations) for a specific team
-    pub fn get_team_info(&self, league_name: &str, team_key: &str) -> Option<(String, Vec<String>)> {
+    pub fn get_team_info(
+        &self,
+        league_name: &str,
+        team_key: &str,
+    ) -> Option<(String, Vec<String>)> {
         let guard = self.inner.team_database.lock();
         guard.as_ref().and_then(|db| {
             db.find_team(league_name, team_key)

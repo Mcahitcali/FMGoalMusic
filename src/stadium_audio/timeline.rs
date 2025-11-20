@@ -5,7 +5,6 @@
 /// - 0.0-0.7s: Goal shout + crowd dominant, music silent/very quiet
 /// - 0.7-1.0s: Music fades in quickly, crowd slightly reduced
 /// - 1.0s+: Music full, crowd as background ambiance
-
 use super::dsp::db_to_linear;
 
 /// Timeline mixing configuration

@@ -74,11 +74,7 @@ pub fn apply_complete_processing(
 /// Apply stadium EQ curve
 ///
 /// Applies the complete EQ chain: HPF, LPF, mid boost, and low-mid cut.
-fn apply_stadium_eq(
-    sample_rate: u32,
-    samples: &mut [f32],
-    eq_params: &super::presets::EqParams,
-) {
+fn apply_stadium_eq(sample_rate: u32, samples: &mut [f32], eq_params: &super::presets::EqParams) {
     if samples.is_empty() {
         return;
     }

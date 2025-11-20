@@ -88,9 +88,9 @@ pub fn generate_variant_params(variant_id: VariantId, seed: Option<u64>) -> Vari
 
     // Fade-in duration: 250-550ms with variant-specific ranges
     let fade_range = match variant_id.number() {
-        1 => (250.0, 350.0),   // Variant 1: faster fade
-        2 => (350.0, 450.0),   // Variant 2: medium fade
-        3 => (450.0, 550.0),   // Variant 3: slower fade
+        1 => (250.0, 350.0), // Variant 1: faster fade
+        2 => (350.0, 450.0), // Variant 2: medium fade
+        3 => (450.0, 550.0), // Variant 3: slower fade
         _ => (350.0, 450.0),
     };
     let fade_in_duration_ms = rng.gen_range(fade_range.0..=fade_range.1);
@@ -278,10 +278,11 @@ mod tests {
         assert_eq!(variants.len(), NUM_VARIANTS);
 
         // Each variant should be different
-        let fade_times: Vec<f32> = variants.iter().map(|(_, v)| v.fade_in_duration_ms).collect();
+        let fade_times: Vec<f32> = variants
+            .iter()
+            .map(|(_, v)| v.fade_in_duration_ms)
+            .collect();
         // Not all should be exactly the same
-        assert!(
-            !(fade_times[0] == fade_times[1] && fade_times[1] == fade_times[2])
-        );
+        assert!(!(fade_times[0] == fade_times[1] && fade_times[1] == fade_times[2]));
     }
 }
