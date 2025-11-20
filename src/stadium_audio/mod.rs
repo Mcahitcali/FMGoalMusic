@@ -353,7 +353,14 @@ fn preprocess_to_wav(
         VariantId::new(3).unwrap()
     };
 
-    preprocess_with_preset(src_path, dst_path, start_offset_ms, window_ms, preset, variant_id)
+    preprocess_with_preset(
+        src_path,
+        dst_path,
+        start_offset_ms,
+        window_ms,
+        preset,
+        variant_id,
+    )
 }
 
 /// Old implementation kept for reference (not used)
