@@ -7,13 +7,13 @@ use std::{
 use dirs::config_dir;
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    div, img, px, AnyElement, AppContext, Bounds, ClickEvent, Context, CursorStyle, Element,
+    div, img, px, AnyElement, App, AppContext, Bounds, ClickEvent, Context, CursorStyle, Element,
     Entity, FocusHandle, Focusable, Image as GpuiImage, ImageFormat, InteractiveElement,
     IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit,
     ParentElement, Pixels, Point, Render, SharedString, Styled, StyledImage, Subscription, Window,
 };
 use gpui_component::{
-    button::{Button, ButtonVariants},
+    button::{Button, ButtonVariant, ButtonVariants},
     input::{Input, InputState},
     scroll::ScrollbarAxis,
     select::{Select, SelectEvent, SelectItem, SelectState},
@@ -45,7 +45,14 @@ struct CachedAudio {
     data: Arc<Vec<u8>>,
 }
 
+#[derive(Debug, Clone, PartialEq)]
+enum EditMode {
+    Add,
+    Edit { league: String, team_key: String },
+}
+
 struct AddTeamForm {
+    mode: EditMode,
     expanded: bool,
     use_existing_league: bool,
     selected_league: Option<String>,
@@ -320,6 +327,9 @@ pub struct MainView {
     ambiance_preview_playing: bool,
     cached_audio: Option<CachedAudio>,
     add_team_form: AddTeamForm,
+    team_being_hovered: Option<(String, String)>,  // (league, team_key)
+    confirm_delete_team: Option<(String, String)>, // (league, team_key) - for confirmation dialog
+    confirm_restore_team: Option<(String, String)>, // (league, team_key) - for confirmation dialog
     monitor_select: Entity<SelectState<Vec<MonitorOption>>>,
     monitor_options: Vec<MonitorOption>,
     region_selection: Option<RegionSelection>,
@@ -399,6 +409,14 @@ impl MainView {
             "assets/icons/trash.png" => Some(Arc::new(GpuiImage::from_bytes(
                 ImageFormat::Png,
                 include_bytes!("../../assets/icons/trash.png").to_vec(),
+            ))),
+            "assets/icons/edit.png" => Some(Arc::new(GpuiImage::from_bytes(
+                ImageFormat::Png,
+                include_bytes!("../../assets/icons/edit.png").to_vec(),
+            ))),
+            "assets/icons/restore.png" => Some(Arc::new(GpuiImage::from_bytes(
+                ImageFormat::Png,
+                include_bytes!("../../assets/icons/restore.png").to_vec(),
             ))),
             _ => None,
         }
@@ -711,6 +729,7 @@ impl MainView {
             ambiance_preview_playing: false,
             cached_audio: None,
             add_team_form: AddTeamForm {
+                mode: EditMode::Add,
                 expanded: false,
                 use_existing_league: true,
                 selected_league: active_league,
@@ -721,6 +740,9 @@ impl MainView {
                 logo_path: None,
                 logo_preview: None,
             },
+            team_being_hovered: None,
+            confirm_delete_team: None,
+            confirm_restore_team: None,
             monitor_select,
             monitor_options,
             region_selection: None,
@@ -916,6 +938,34 @@ impl MainView {
     // Keyboard Shortcut Action Handlers
     // ============================================================================
 
+    /// Check if any text input field currently has focus
+    /// This prevents keyboard shortcuts from interfering with text input
+    fn is_any_input_focused(&self, window: &Window, cx: &App) -> bool {
+        // Check add team form inputs
+        if self.add_team_form.team_name_input.read(cx).focus_handle(cx).is_focused(window) {
+            return true;
+        }
+        if self.add_team_form.new_league_input.read(cx).focus_handle(cx).is_focused(window) {
+            return true;
+        }
+        if self.add_team_form.variations_input.read(cx).focus_handle(cx).is_focused(window) {
+            return true;
+        }
+
+        // Check other inputs
+        if self.custom_phrase_input.read(cx).focus_handle(cx).is_focused(window) {
+            return true;
+        }
+        if self.goal_offset_input.read(cx).focus_handle(cx).is_focused(window) {
+            return true;
+        }
+        if self.ambiance_offset_input.read(cx).focus_handle(cx).is_focused(window) {
+            return true;
+        }
+
+        false
+    }
+
     /// Toggle monitoring (start/stop)
     fn toggle_monitoring(
         &mut self,
@@ -943,9 +993,14 @@ impl MainView {
     fn preview_play_pause(
         &mut self,
         _: &PreviewPlayPause,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // Don't trigger if user is typing in an input field
+        if self.is_any_input_focused(window, cx) {
+            return;
+        }
+
         // Only works if we're on the Library tab
         if self.active_tab != AppTab::Library {
             return;
@@ -1039,27 +1094,43 @@ impl MainView {
     /// Add music file to library
     fn add_music_file(&mut self, _: &AddMusicFile, _window: &mut Window, cx: &mut Context<Self>) {
         // Open file dialog
-        if let Some(path) = rfd::FileDialog::new()
-            .add_filter("Audio Files", &["mp3", "wav", "ogg", "flac", "m4a"])
-            .pick_file()
-        {
-            if let Err(err) = self.controller.add_music_file(path.clone()) {
-                self.status_text = format!("Failed to add music: {err:#}").into();
-            } else {
-                self.status_text = format!("Added: {}", path.display()).into();
-                self.active_tab = AppTab::Library; // Switch to library tab
+        cx.spawn(|weak: gpui::WeakEntity<MainView>, app: &mut gpui::AsyncApp| {
+            let app = app.clone();
+            async move {
+                if let Some(handle) = rfd::AsyncFileDialog::new()
+                    .add_filter("Audio Files", &["mp3", "wav", "ogg", "flac", "m4a"])
+                    .pick_file()
+                    .await
+                {
+                    let path = handle.path().to_path_buf();
+                    let _ = app.update(|app_ctx: &mut App| {
+                        let _ = weak.update(app_ctx, move |this: &mut MainView, cx| {
+                            if let Err(err) = this.controller.add_music_file(path.clone()) {
+                                this.status_text = format!("Failed to add music: {err:#}").into();
+                            } else {
+                                this.status_text = format!("Added: {}", path.display()).into();
+                                this.active_tab = AppTab::Library; // Switch to library tab
+                            }
+                            cx.notify();
+                        });
+                    });
+                }
             }
-        }
-        cx.notify();
+        }).detach();
     }
 
     /// Remove selected music file
     fn remove_music_file(
         &mut self,
         _: &RemoveMusicFile,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // Don't trigger if user is typing in an input field
+        if self.is_any_input_focused(window, cx) {
+            return;
+        }
+
         let selected = self.controller.state().lock().selected_music_index;
         if let Some(idx) = selected {
             if let Err(err) = self.controller.remove_music(idx) {
@@ -1683,18 +1754,32 @@ impl MainView {
                     .primary()
                     .child(div().mr_1p5().child("+"))
                     .label("Add Music")
-                    .on_click(cx.listener(|this, _event: &ClickEvent, _window, cx| {
-                        if let Some(path) = rfd::FileDialog::new()
-                            .add_filter("Audio Files", &["mp3", "wav", "ogg", "flac", "m4a"])
-                            .pick_file()
-                        {
-                            if let Err(err) = this.controller.add_music_file(path) {
-                                this.status_text = format!("{err:#}").into();
-                            } else {
-                                this.refresh_status();
+                    .on_click(cx.listener(|_this, _event: &ClickEvent, _window, cx| {
+                        cx.spawn(|weak: gpui::WeakEntity<MainView>, app: &mut gpui::AsyncApp| {
+                            let app = app.clone();
+                            async move {
+                                if let Some(handle) = rfd::AsyncFileDialog::new()
+                                    .add_filter(
+                                        "Audio Files",
+                                        &["mp3", "wav", "ogg", "flac", "m4a"],
+                                    )
+                                    .pick_file()
+                                    .await
+                                {
+                                    let path = handle.path().to_path_buf();
+                                    let _ = app.update(|app_ctx: &mut App| {
+                                        let _ = weak.update(app_ctx, move |this: &mut MainView, cx| {
+                                            if let Err(err) = this.controller.add_music_file(path) {
+                                                this.status_text = format!("{err:#}").into();
+                                            } else {
+                                                this.refresh_status();
+                                            }
+                                            cx.notify();
+                                        });
+                                    });
+                                }
                             }
-                        }
-                        cx.notify();
+                        }).detach();
                     })),
             );
 
@@ -1964,18 +2049,32 @@ impl MainView {
                     .primary()
                     .child(div().mr_1p5().child("+"))
                     .label("Add Music")
-                    .on_click(cx.listener(|this, _event: &ClickEvent, _window, cx| {
-                        if let Some(path) = rfd::FileDialog::new()
-                            .add_filter("Audio", &["wav"]) // ambiance uses wav in current pipeline
-                            .pick_file()
-                        {
-                            if let Err(err) = this.controller.set_goal_ambiance_path(Some(path)) {
-                                this.status_text = format!("{err:#}").into();
-                            } else {
-                                this.refresh_status();
+                    .on_click(cx.listener(|_this, _event: &ClickEvent, _window, cx| {
+                        cx.spawn(|weak: gpui::WeakEntity<MainView>, app: &mut gpui::AsyncApp| {
+                            let app = app.clone();
+                            async move {
+                                if let Some(handle) = rfd::AsyncFileDialog::new()
+                                    .add_filter("Audio", &["wav"])
+                                    .pick_file()
+                                    .await
+                                {
+                                    let path = handle.path().to_path_buf();
+                                    let _ = app.update(|app_ctx: &mut App| {
+                                        let _ = weak.update(app_ctx, move |this: &mut MainView, cx| {
+                                            if let Err(err) = this
+                                                .controller
+                                                .set_goal_ambiance_path(Some(path))
+                                            {
+                                                this.status_text = format!("{err:#}").into();
+                                            } else {
+                                                this.refresh_status();
+                                            }
+                                            cx.notify();
+                                        });
+                                    });
+                                }
                             }
-                        }
-                        cx.notify();
+                        }).detach();
                     })),
             );
 
@@ -2555,6 +2654,10 @@ impl MainView {
             }
         });
 
+        // Check team flags for conditional actions
+        let is_custom = self.controller.is_team_custom(league, team_key);
+        let is_modified = self.controller.is_team_modified(league, team_key);
+
         div()
             .border_1()
             .border_color(if is_selected {
@@ -2591,6 +2694,210 @@ impl MainView {
                         .child(div().text_xs().text_color(gpui::white()).child("✓")),
                 )
             })
+            // Action buttons row
+            .child(
+                div()
+                    .flex()
+                    .gap_1()
+                    .mt_2()
+                    .child(
+                        div()
+                            .px_2()
+                            .py_1()
+                            .rounded_sm()
+                            .bg(cx.theme().muted)
+                            .cursor_pointer()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener({
+                                    let league = league.to_string();
+                                    let key = team_key.to_string();
+                                    move |this, _event: &MouseDownEvent, window, cx| {
+                                        this.edit_team_clicked(league.clone(), key.clone(), window, cx);
+                                    }
+                                }),
+                            )
+                            .child(self.render_png_icon("assets/icons/edit.png", 14.0, "✏️")),
+                    )
+                    .when(is_custom, |parent| {
+                        parent.child(
+                            div()
+                                .px_2()
+                                .py_1()
+                                .rounded_sm()
+                                .bg(cx.theme().muted)
+                                .cursor_pointer()
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener({
+                                        let league = league.to_string();
+                                        let key = team_key.to_string();
+                                        move |this, _event: &MouseDownEvent, _window, cx| {
+                                            this.delete_team_clicked(league.clone(), key.clone(), cx);
+                                        }
+                                    }),
+                                )
+                                .child(div().text_xs().child("🗑️")),
+                        )
+                    })
+                    .when(is_modified, |parent| {
+                        parent.child(
+                            div()
+                                .px_2()
+                                .py_1()
+                                .rounded_sm()
+                                .bg(cx.theme().muted)
+                                .cursor_pointer()
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener({
+                                        let league = league.to_string();
+                                        let key = team_key.to_string();
+                                        move |this, _event: &MouseDownEvent, _window, cx| {
+                                            this.restore_team_clicked(league.clone(), key.clone(), cx);
+                                        }
+                                    }),
+                                )
+                                .child(self.render_png_icon("assets/icons/restore.png", 14.0, "↺")),
+                        )
+                    }),
+            )
+    }
+
+    fn render_delete_confirmation_dialog(
+        &self,
+        league: &str,
+        team_key: &str,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let team = self.controller.get_team_info(league, team_key);
+        let team_name = team.map(|t| t.0).unwrap_or_else(|| team_key.to_string());
+
+        div()
+            .absolute()
+            .inset_0()
+            .bg(gpui::rgba(0x00000099))
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                div()
+                    .bg(cx.theme().background)
+                    .border_1()
+                    .border_color(cx.theme().border)
+                    .rounded_lg()
+                    .p_6()
+                    .w(px(400.0))
+                    .flex()
+                    .flex_col()
+                    .gap_4()
+                    .child(
+                        div()
+                            .text_lg()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(cx.theme().foreground)
+                            .child("Delete Team?"),
+                    )
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(format!(
+                                "Are you sure you want to delete '{}'? This action cannot be undone.",
+                                team_name
+                            )),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .gap_3()
+                            .justify_end()
+                            .child(
+                                Button::new("cancel-delete")
+                                    .ghost()
+                                    .label("Cancel")
+                                    .on_click(cx.listener(|this, _event, _window, _cx| {
+                                        this.cancel_delete_team();
+                                    })),
+                            )
+                            .child(
+                                Button::new("confirm-delete")
+                                    .primary()
+                                    .label("Delete")
+                                    .on_click(cx.listener(|this, _event, window, cx| {
+                                        this.confirm_delete_team_action(window, cx);
+                                    })),
+                            ),
+                    ),
+            )
+    }
+
+    fn render_restore_confirmation_dialog(
+        &self,
+        league: &str,
+        team_key: &str,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let team = self.controller.get_team_info(league, team_key);
+        let team_name = team.map(|t| t.0).unwrap_or_else(|| team_key.to_string());
+
+        div()
+            .absolute()
+            .inset_0()
+            .bg(gpui::rgba(0x00000099))
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                div()
+                    .bg(cx.theme().background)
+                    .border_1()
+                    .border_color(cx.theme().border)
+                    .rounded_lg()
+                    .p_6()
+                    .w(px(400.0))
+                    .flex()
+                    .flex_col()
+                    .gap_4()
+                    .child(
+                        div()
+                            .text_lg()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(cx.theme().foreground)
+                            .child("Restore to Default?"),
+                    )
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(format!(
+                                "Are you sure you want to restore '{}' to its default settings? All custom changes will be lost.",
+                                team_name
+                            )),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .gap_3()
+                            .justify_end()
+                            .child(
+                                Button::new("cancel-restore")
+                                    .ghost()
+                                    .label("Cancel")
+                                    .on_click(cx.listener(|this, _event, _window, _cx| {
+                                        this.cancel_restore_team();
+                                    })),
+                            )
+                            .child(
+                                Button::new("confirm-restore")
+                                    .primary()
+                                    .label("Restore")
+                                    .on_click(cx.listener(|this, _event, window, cx| {
+                                        this.confirm_restore_team_action(window, cx);
+                                    })),
+                            ),
+                    ),
+            )
     }
 
     fn render_add_team_placeholder(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -2608,8 +2915,28 @@ impl MainView {
             .cursor_pointer()
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|this, _event: &MouseDownEvent, _window, cx| {
+                cx.listener(|this, _event: &MouseDownEvent, window, cx| {
                     this.add_team_form.expanded = true;
+                    this.add_team_form.mode = EditMode::Add;
+                    this.add_team_form.error = None;
+                    this.add_team_form.logo_path = None;
+                    this.add_team_form.logo_preview = None;
+
+                    // Reset inputs
+                    this.add_team_form.team_name_input.update(cx, |state, cx| {
+                        state.set_value("", window, cx);
+                    });
+                    this.add_team_form.variations_input.update(cx, |state, cx| {
+                        state.set_value("", window, cx);
+                    });
+                    this.add_team_form.new_league_input.update(cx, |state, cx| {
+                        state.set_value("", window, cx);
+                    });
+
+                    // Reset selection
+                    this.add_team_form.selected_league = this.active_league.clone();
+                    this.add_team_form.use_existing_league = true;
+
                     cx.notify();
                 }),
             )
@@ -2681,19 +3008,38 @@ impl MainView {
             variations.insert(0, team_name.clone());
         }
 
-        self.controller
-            .add_custom_team(
-                league_name.clone(),
-                team_name.clone(),
-                variations,
-                create_new,
-                self.add_team_form.logo_path.clone(),
-            )
-            .map_err(|err| format!("{err:#}"))?;
+        // Check mode: Add or Edit
+        match &self.add_team_form.mode {
+            EditMode::Add => {
+                // Add new custom team
+                self.controller
+                    .add_custom_team(
+                        league_name.clone(),
+                        team_name.clone(),
+                        variations,
+                        create_new,
+                        self.add_team_form.logo_path.clone(),
+                    )
+                    .map_err(|err| format!("{err:#}"))?;
+            }
+            EditMode::Edit { league, team_key } => {
+                // Update existing team
+                self.controller
+                    .update_team(
+                        league.clone(),
+                        team_key.clone(),
+                        team_name.clone(),
+                        variations,
+                        self.add_team_form.logo_path.clone(),
+                    )
+                    .map_err(|err| format!("{err:#}"))?;
+            }
+        }
 
         self.active_league = Some(league_name.clone());
         self.add_team_form.selected_league = Some(league_name.clone());
         self.controller.set_league(Some(league_name));
+        self.add_team_form.mode = EditMode::Add; // Reset to Add mode
         self.clear_team_form(window, cx);
         self.refresh_status();
         Ok(())
@@ -2714,6 +3060,99 @@ impl MainView {
         self.add_team_form.logo_preview = None;
     }
 
+    /// Handler for edit team button click
+    fn edit_team_clicked(
+        &mut self,
+        league: String,
+        team_key: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // Get team data from database
+        if let Some(db) = self.controller.team_database() {
+            if let Some(team) = db.find_team(&league, &team_key) {
+                // Populate form with existing team data
+                self.add_team_form.team_name_input.update(cx, |state, cx| {
+                    state.set_value(&team.display_name, window, cx);
+                });
+
+                // Set variations (join with newlines for multiline input)
+                let variations_text = team.variations.join("\n");
+                self.add_team_form.variations_input.update(cx, |state, cx| {
+                    state.set_value(&variations_text, window, cx);
+                });
+
+                // Set mode to Edit
+                self.add_team_form.mode = EditMode::Edit {
+                    league: league.clone(),
+                    team_key: team_key.clone(),
+                };
+
+                // Set league (editing existing, so always use existing league)
+                self.add_team_form.use_existing_league = true;
+                self.add_team_form.selected_league = Some(league.clone());
+
+                // Expand form
+                self.add_team_form.expanded = true;
+
+                // Clear any errors
+                self.add_team_form.error = None;
+
+                // Note: Logo stays as None - user can choose to update it or leave unchanged
+                self.add_team_form.logo_path = None;
+                self.add_team_form.logo_preview = None;
+
+                cx.notify();
+            }
+        }
+    }
+
+    /// Handler for delete team button click
+    fn delete_team_clicked(&mut self, league: String, team_key: String, cx: &mut Context<Self>) {
+        self.confirm_delete_team = Some((league, team_key));
+        cx.notify();
+    }
+
+    /// Confirm and execute team deletion
+    fn confirm_delete_team_action(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        if let Some((league, team_key)) = self.confirm_delete_team.clone() {
+            if let Err(err) = self.controller.delete_team(league, team_key) {
+                self.status_text = format!("Failed to delete team: {err:#}").into();
+            }
+            self.confirm_delete_team = None;
+            self.refresh_status();
+            cx.notify();
+        }
+    }
+
+    /// Cancel delete confirmation
+    fn cancel_delete_team(&mut self) {
+        self.confirm_delete_team = None;
+    }
+
+    /// Handler for restore team button click
+    fn restore_team_clicked(&mut self, league: String, team_key: String, cx: &mut Context<Self>) {
+        self.confirm_restore_team = Some((league, team_key));
+        cx.notify();
+    }
+
+    /// Confirm and execute team restoration
+    fn confirm_restore_team_action(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        if let Some((league, team_key)) = self.confirm_restore_team.clone() {
+            if let Err(err) = self.controller.restore_team(league, team_key) {
+                self.status_text = format!("Failed to restore team: {err:#}").into();
+            }
+            self.confirm_restore_team = None;
+            self.refresh_status();
+            cx.notify();
+        }
+    }
+
+    /// Cancel restore confirmation
+    fn cancel_restore_team(&mut self) {
+        self.confirm_restore_team = None;
+    }
+
     fn render_add_team_section(
         &mut self,
         cx: &mut Context<Self>,
@@ -2729,7 +3168,20 @@ impl MainView {
             .ghost()
             .label(toggle_label)
             .on_click(cx.listener(|this, _event: &ClickEvent, window, cx| {
-                this.add_team_form.expanded = !this.add_team_form.expanded;
+                let was_expanded = this.add_team_form.expanded;
+                this.add_team_form.expanded = !was_expanded;
+
+                // When opening the form, reset to Add mode and clear inputs
+                if !was_expanded {
+                    this.add_team_form.mode = EditMode::Add;
+                    // Create fresh input entities to clear them
+                    this.add_team_form.team_name_input = cx.new(|cx| InputState::new(window, cx));
+                    this.add_team_form.variations_input = cx.new(|cx| InputState::new(window, cx));
+                    this.add_team_form.logo_path = None;
+                    this.add_team_form.logo_preview = None;
+                    this.add_team_form.error = None;
+                }
+                cx.notify();
             }));
 
         let header = div()
@@ -2846,38 +3298,49 @@ impl MainView {
             let select_logo_button = Button::new("select-team-logo")
                 .ghost()
                 .label("Select Logo")
-                .on_click(cx.listener(|this, _event: &ClickEvent, _window, context| {
-                    if let Some(path) = rfd::FileDialog::new()
-                        .add_filter("PNG Images", &["png"])
-                        .pick_file()
-                    {
-                        match this.try_set_logo_preview(&path) {
-                            Ok(()) => {
-                                this.add_team_form.logo_path = Some(path.clone());
-                                this.add_team_form.error = None;
-                                this.status_text = "Team logo updated".into();
-                            }
-                            Err(err) => {
-                                this.add_team_form.logo_path = None;
-                                this.add_team_form.logo_preview = None;
-                                this.add_team_form.error = Some(err);
-                                this.status_text = "Failed to load logo".into();
+                .on_click(cx.listener(|_this, _event: &ClickEvent, _window, cx| {
+                    cx.spawn(|weak: gpui::WeakEntity<MainView>, app: &mut gpui::AsyncApp| {
+                        let app = app.clone();
+                        async move {
+                            if let Some(handle) = rfd::AsyncFileDialog::new()
+                                .add_filter("PNG Images", &["png"])
+                                .pick_file()
+                                .await
+                            {
+                                let path = handle.path().to_path_buf();
+                                let _ = app.update(|app_ctx: &mut App| {
+                                    let _ = weak.update(app_ctx, move |this: &mut MainView, cx| {
+                                        match this.try_set_logo_preview(&path) {
+                                            Ok(()) => {
+                                                this.add_team_form.logo_path = Some(path.clone());
+                                                this.add_team_form.error = None;
+                                                this.status_text = "Team logo updated".into();
+                                            }
+                                            Err(err) => {
+                                                this.add_team_form.logo_path = None;
+                                                this.add_team_form.logo_preview = None;
+                                                this.add_team_form.error = Some(err);
+                                                this.status_text = "Failed to load logo".into();
+                                            }
+                                        }
+                                        cx.notify();
+                                    });
+                                });
                             }
                         }
-                        context.notify();
-                    }
+                    }).detach();
                 }));
 
             let clear_logo_button = Button::new("clear-team-logo")
                 .ghost()
                 .label("Clear Logo")
                 .disabled(self.add_team_form.logo_path.is_none())
-                .on_click(cx.listener(|this, _event: &ClickEvent, _window, context| {
+                .on_click(cx.listener(|this, _event: &ClickEvent, _window, cx| {
                     this.add_team_form.logo_path = None;
                     this.add_team_form.logo_preview = None;
                     this.add_team_form.error = None;
                     this.status_text = "Logo cleared".into();
-                    context.notify();
+                    cx.notify();
                 }));
 
             let logo_input = div()
@@ -3766,8 +4229,15 @@ impl MainView {
                             .px(px(8.0))
                             .py(px(6.0))
                             .rounded_md()
-                            .bg(cx.theme().secondary_foreground)
-                            .child(div().text_sm().child(phrase.clone()))
+                            .bg(cx.theme().list)
+                            .border_1()
+                            .border_color(cx.theme().border)
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .text_color(cx.theme().foreground)
+                                    .child(phrase.clone())
+                            )
                             .child(
                                 Button::new(("remove-phrase", idx as u32))
                                     .ghost()
@@ -4942,6 +5412,18 @@ impl Render for MainView {
             .on_action(cx.listener(Self::open_settings))
             .on_action(cx.listener(Self::check_for_updates))
             .on_action(cx.listener(Self::quit_app))
+            // Manual key handlers for keys that shouldn't be bound globally
+            // Space key for preview play/pause (only when not typing)
+            .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
+                if event.keystroke.key == "space" && !event.keystroke.modifiers.control && !event.keystroke.modifiers.alt && !event.keystroke.modifiers.shift && !event.keystroke.modifiers.platform {
+                    if !this.is_any_input_focused(window, cx) && this.active_tab == AppTab::Library {
+                        if let Err(err) = this.toggle_music_preview() {
+                            this.status_text = err.into();
+                        }
+                        cx.notify();
+                    }
+                }
+            }))
             .flex()
             .size_full()
             .bg(cx.theme().background)
@@ -4972,6 +5454,13 @@ impl Render for MainView {
                     )
                     .child(self.render_footer(cx)),
             )
+            // Confirmation dialogs as overlays
+            .when_some(self.confirm_delete_team.clone(), |parent, (league, team_key)| {
+                parent.child(self.render_delete_confirmation_dialog(&league, &team_key, cx))
+            })
+            .when_some(self.confirm_restore_team.clone(), |parent, (league, team_key)| {
+                parent.child(self.render_restore_confirmation_dialog(&league, &team_key, cx))
+            })
     }
 }
 

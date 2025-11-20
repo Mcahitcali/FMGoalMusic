@@ -8,6 +8,12 @@ use std::path::PathBuf;
 pub struct Team {
     pub display_name: String,
     pub variations: Vec<String>,
+    /// Whether this team was created by the user (vs built-in)
+    #[serde(default)]
+    pub is_custom: bool,
+    /// Whether this built-in team was modified by the user
+    #[serde(default)]
+    pub is_modified: bool,
 }
 
 /// Database of all teams organized by league
@@ -181,6 +187,180 @@ impl TeamDatabase {
         self.leagues
             .get(league_name)
             .map(|teams| teams.contains_key(team_key))
+            .unwrap_or(false)
+    }
+
+    /// Update an existing team (for editing functionality)
+    pub fn update_team(
+        &mut self,
+        league_name: &str,
+        old_team_key: &str,
+        new_team: Team,
+        new_team_key: &str,
+    ) -> Result<(), String> {
+        // Get the league
+        let teams = self
+            .leagues
+            .get_mut(league_name)
+            .ok_or_else(|| format!("League '{}' not found", league_name))?;
+
+        // Check if old team exists
+        if !teams.contains_key(old_team_key) {
+            return Err(format!(
+                "Team '{}' not found in league '{}'",
+                old_team_key, league_name
+            ));
+        }
+
+        // If team_key changed (name changed), check new key doesn't exist
+        if old_team_key != new_team_key && teams.contains_key(new_team_key) {
+            return Err(format!(
+                "Team '{}' already exists in league '{}'",
+                new_team_key, league_name
+            ));
+        }
+
+        // Remove old entry
+        teams.remove(old_team_key);
+
+        // Insert updated team with new key
+        teams.insert(new_team_key.to_string(), new_team.clone());
+
+        tracing::info!(
+            "[teams] Updated team: {} -> {} in league: {}",
+            old_team_key,
+            new_team.display_name,
+            league_name
+        );
+        Ok(())
+    }
+
+    /// Remove a team from a league (only custom teams should be removable)
+    pub fn remove_team(&mut self, league_name: &str, team_key: &str) -> Result<(), String> {
+        // Get the league
+        let teams = self
+            .leagues
+            .get_mut(league_name)
+            .ok_or_else(|| format!("League '{}' not found", league_name))?;
+
+        // Check if team exists and is custom
+        let team = teams
+            .get(team_key)
+            .ok_or_else(|| format!("Team '{}' not found", team_key))?;
+
+        if !team.is_custom {
+            return Err("Cannot delete built-in team. Only custom teams can be deleted.".to_string());
+        }
+
+        // Remove the team
+        teams.remove(team_key);
+
+        tracing::info!("[teams] Removed custom team: {} from league: {}", team_key, league_name);
+        Ok(())
+    }
+
+    /// Restore a modified built-in team to its default state.
+    ///
+    /// Returns the final team key under which the restored team is stored.
+    /// This may differ from the provided `team_key` when the team key was
+    /// changed during editing and is being reverted back to the original
+    /// default key.
+    pub fn restore_team_to_default(
+        &mut self,
+        league_name: &str,
+        team_key: &str,
+    ) -> Result<String, String> {
+        // Load the embedded default database
+        let default_db = Self::load_embedded()
+            .map_err(|e| format!("Failed to load default database: {}", e))?;
+
+        // Get the current team from the user database
+        let teams = self
+            .leagues
+            .get_mut(league_name)
+            .ok_or_else(|| format!("League '{}' not found", league_name))?;
+
+        let current_team = teams
+            .get(team_key)
+            .ok_or_else(|| format!("Team '{}' not found", team_key))?;
+
+        // Can only restore modified built-in teams
+        if current_team.is_custom {
+            return Err("Cannot restore custom team. Use delete instead.".to_string());
+        }
+
+        // Find the default team and its original key in the embedded DB
+        let (default_key, mut default_team) =
+            if let Some(team) = default_db.find_team(league_name, team_key) {
+                (team_key.to_string(), team)
+            } else {
+                // Fallback: match by normalized display name within the same league.
+                // This helps when the key was changed during editing (e.g. different slug),
+                // but the name still clearly corresponds to an existing built-in team.
+                let normalize = |name: &str| {
+                    let trimmed = name.trim();
+                    let without_suffix = trimmed.trim_end_matches(|c: char| {
+                        c.is_ascii_digit() || c == '-' || c == '_' || c.is_whitespace()
+                    });
+                    without_suffix.to_lowercase()
+                };
+
+                let target_name = normalize(&current_team.display_name);
+
+                let league_teams = default_db
+                    .get_teams(league_name)
+                    .ok_or_else(|| {
+                        format!("League '{}' not found in default database", league_name)
+                    })?;
+
+                league_teams
+                    .into_iter()
+                    .find(|(_, team)| normalize(&team.display_name) == target_name)
+                    .ok_or_else(|| {
+                        format!("Team '{}' not found in default database", team_key)
+                    })?
+            };
+
+        // Replace with default version (ensuring flags are reset)
+        default_team.is_modified = false;
+        default_team.is_custom = false;
+
+        // Remove current entry
+        teams.remove(team_key);
+
+        // Insert under the original default key when possible; if that key is
+        // already taken by another team in this league, fall back to the
+        // current key to avoid clobbering data.
+        let final_key = if !teams.contains_key(&default_key) {
+            default_key
+        } else {
+            team_key.to_string()
+        };
+
+        teams.insert(final_key.clone(), default_team);
+
+        tracing::info!(
+            "[teams] Restored team to default: {} (key -> {}) in league: {}",
+            team_key,
+            final_key,
+            league_name
+        );
+
+        // Return the key that the restored team now uses.
+        Ok(final_key)
+    }
+
+    /// Check if a team is custom (user-created)
+    pub fn is_team_custom(&self, league_name: &str, team_key: &str) -> bool {
+        self.find_team(league_name, team_key)
+            .map(|team| team.is_custom)
+            .unwrap_or(false)
+    }
+
+    /// Check if a team is modified (built-in team that was edited)
+    pub fn is_team_modified(&self, league_name: &str, team_key: &str) -> bool {
+        self.find_team(league_name, team_key)
+            .map(|team| team.is_modified)
             .unwrap_or(false)
     }
 }

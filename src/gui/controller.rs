@@ -473,6 +473,8 @@ impl GuiController {
         let team = Team {
             display_name: team_name.clone(),
             variations,
+            is_custom: true,      // Mark as user-created team
+            is_modified: false,   // Not applicable for new custom teams
         };
 
         db.add_team(league_name.clone(), team_key.clone(), team)
@@ -550,6 +552,228 @@ impl GuiController {
         );
 
         Ok(())
+    }
+
+    /// Update an existing team (edit functionality)
+    pub fn update_team(
+        &self,
+        league_name: String,
+        old_team_key: String,
+        new_team_name: String,
+        new_variations: Vec<String>,
+        new_logo_path: Option<PathBuf>,
+    ) -> Result<()> {
+        let mut guard = self.inner.team_database.lock();
+        let db = guard
+            .as_mut()
+            .ok_or_else(|| anyhow!("team database not available"))?;
+
+        // Get the current team to check if it's custom or modified
+        let current_team = db
+            .find_team(&league_name, &old_team_key)
+            .ok_or_else(|| anyhow!("Team not found"))?;
+
+        let new_team_key = slugify(&new_team_name);
+
+        // Create updated team, preserving or setting the appropriate flags
+        let updated_team = Team {
+            display_name: new_team_name.clone(),
+            variations: new_variations,
+            is_custom: current_team.is_custom,
+            is_modified: if current_team.is_custom {
+                false // Custom teams can't be "modified"
+            } else {
+                true  // Built-in teams become modified when edited
+            },
+        };
+
+        // Update the team in database
+        db.update_team(&league_name, &old_team_key, updated_team, &new_team_key)
+            .map_err(|e| anyhow!(e))?;
+
+        // Handle logo updates
+        if let Some(path) = new_logo_path {
+            // Save new logo
+            self.save_team_logo(&league_name, &new_team_key, &path)?;
+        } else if old_team_key != new_team_key {
+            // Team name changed - rename existing logo if it exists
+            self.rename_team_logo(&league_name, &old_team_key, &new_team_key)?;
+        }
+
+        // Save database
+        db.save()
+            .map_err(|err| anyhow!("failed to save team database: {err}"))?;
+
+        // Update selected team if we just edited the currently selected team
+        {
+            let mut state = self.inner.state.lock();
+            if let Some(ref selected) = state.selected_team {
+                if selected.league == league_name && selected.team_key == old_team_key {
+                    state.selected_team = Some(SelectedTeam {
+                        league: league_name.clone(),
+                        team_key: new_team_key.clone(),
+                        display_name: new_team_name.clone(),
+                    });
+                }
+            }
+            state.status_message = format!("Updated team: {}", new_team_name);
+        }
+
+        self.save_config()?;
+        Ok(())
+    }
+
+    /// Delete a custom team
+    pub fn delete_team(&self, league_name: String, team_key: String) -> Result<()> {
+        let mut guard = self.inner.team_database.lock();
+        let db = guard
+            .as_mut()
+            .ok_or_else(|| anyhow!("team database not available"))?;
+
+        // Remove team (this will fail if it's not custom)
+        db.remove_team(&league_name, &team_key)
+            .map_err(|e| anyhow!(e))?;
+
+        // Delete logo if exists
+        self.delete_team_logo(&league_name, &team_key)?;
+
+        // Save database
+        db.save()
+            .map_err(|err| anyhow!("failed to save team database: {err}"))?;
+
+        // Clear selection if we just deleted the currently selected team
+        {
+            let mut state = self.inner.state.lock();
+            if let Some(ref selected) = state.selected_team {
+                if selected.league == league_name && selected.team_key == team_key {
+                    state.selected_team = None;
+                }
+            }
+            state.status_message = format!("Deleted custom team");
+        }
+
+        self.save_config()?;
+        Ok(())
+    }
+
+    /// Restore a modified built-in team to its default state
+    pub fn restore_team(&self, league_name: String, team_key: String) -> Result<()> {
+        let mut guard = self.inner.team_database.lock();
+        let db = guard
+            .as_mut()
+            .ok_or_else(|| anyhow!("team database not available"))?;
+
+        // Restore to default and get the final key under which the team is stored.
+        let final_key = db
+            .restore_team_to_default(&league_name, &team_key)
+            .map_err(|e| anyhow!(e))?;
+
+        // Preserve any existing custom logo file by renaming it if the
+        // team's key changed during restore. This keeps the logo associated
+        // with the restored team instead of leaving it orphaned under the
+        // old key.
+        if final_key != team_key {
+            if let Err(err) = self.rename_team_logo(&league_name, &team_key, &final_key) {
+                tracing::error!(
+                    "[logo] Failed to rename logo when restoring team {} in {}: {err}",
+                    team_key,
+                    league_name
+                );
+            }
+        }
+
+        // Save database
+        db.save()
+            .map_err(|err| anyhow!("failed to save team database: {err}"))?;
+
+        // Update status
+        {
+            let mut state = self.inner.state.lock();
+            state.status_message = format!("Restored team to default");
+        }
+
+        Ok(())
+    }
+
+    /// Rename a team logo file when team name changes
+    fn rename_team_logo(
+        &self,
+        league_name: &str,
+        old_team_key: &str,
+        new_team_key: &str,
+    ) -> Result<()> {
+        let base_dir = config_dir()
+            .ok_or_else(|| anyhow!("Could not determine user config directory"))?
+            .join("FMGoalMusic")
+            .join("teams")
+            .join(league_name);
+
+        let old_path = base_dir.join(format!("{}.png", old_team_key));
+        let new_path = base_dir.join(format!("{}.png", new_team_key));
+
+        // Only rename if old logo exists
+        if old_path.exists() {
+            fs::rename(&old_path, &new_path).with_context(|| {
+                format!(
+                    "Failed to rename logo from {} to {}",
+                    old_path.display(),
+                    new_path.display()
+                )
+            })?;
+            info!(
+                "[logo] Renamed team logo: {} -> {}",
+                old_team_key, new_team_key
+            );
+        }
+
+        Ok(())
+    }
+
+    /// Delete a team logo file
+    fn delete_team_logo(&self, league_name: &str, team_key: &str) -> Result<()> {
+        let logo_path = config_dir()
+            .ok_or_else(|| anyhow!("Could not determine user config directory"))?
+            .join("FMGoalMusic")
+            .join("teams")
+            .join(league_name)
+            .join(format!("{}.png", team_key));
+
+        // Only delete if exists
+        if logo_path.exists() {
+            fs::remove_file(&logo_path).with_context(|| {
+                format!("Failed to delete logo: {}", logo_path.display())
+            })?;
+            info!("[logo] Deleted team logo: {}", team_key);
+        }
+
+        Ok(())
+    }
+
+    /// Check if a team is custom (user-created)
+    pub fn is_team_custom(&self, league_name: &str, team_key: &str) -> bool {
+        let guard = self.inner.team_database.lock();
+        guard
+            .as_ref()
+            .map(|db| db.is_team_custom(league_name, team_key))
+            .unwrap_or(false)
+    }
+
+    /// Check if a team is modified (built-in team that was edited)
+    pub fn is_team_modified(&self, league_name: &str, team_key: &str) -> bool {
+        let guard = self.inner.team_database.lock();
+        guard
+            .as_ref()
+            .map(|db| db.is_team_modified(league_name, team_key))
+            .unwrap_or(false)
+    }
+
+    /// Get team info (display name and variations) for a specific team
+    pub fn get_team_info(&self, league_name: &str, team_key: &str) -> Option<(String, Vec<String>)> {
+        let guard = self.inner.team_database.lock();
+        guard.as_ref().and_then(|db| {
+            db.find_team(league_name, team_key)
+                .map(|team| (team.display_name, team.variations))
+        })
     }
 
     pub fn clear_team_selection(&self) -> Result<()> {
