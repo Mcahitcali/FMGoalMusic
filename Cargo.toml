@@ -1,6 +1,6 @@
 [package]
 name = "fm-goal-musics"
-version = "0.3.4"
+version = "0.3.7"
 edition = "2021"
 
 [[bin]]
@@ -74,6 +74,7 @@ sysinfo = "0.30"
 # Concurrency primitives (better than std)
 crossbeam-channel = "0.5"  # Better channels than std::mpsc
 parking_lot = "0.12"       # Faster locks than std::sync
+include_dir = "0.7"
 
 # Application packaging
 [target.'cfg(target_os = "macos")'.dependencies]

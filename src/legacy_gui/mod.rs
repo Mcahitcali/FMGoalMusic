@@ -120,6 +120,11 @@ impl FMGoalMusicsApp {
         let team_database = match crate::teams::TeamDatabase::load() {
             Ok(db) => {
                 let db_path = crate::teams::TeamDatabase::database_path_display();
+                if let Err(err) = crate::team_assets::ensure_default_team_logos(&db) {
+                    tracing::warn!(
+                        "[fm-goal-musics] Failed to prepare default team logos: {err:#}"
+                    );
+                }
                 tracing::info!(
                     "[fm-goal-musics] Team database loaded successfully from: {}",
                     db_path

@@ -20,6 +20,7 @@ mod ocr;
 mod slug;
 mod stadium_audio;
 mod state;
+mod team_assets;
 mod team_matcher;
 mod teams;
 mod update_checker;
