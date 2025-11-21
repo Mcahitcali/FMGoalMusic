@@ -33,6 +33,8 @@ fn rasterize_svg_icons() -> Result<(), Box<dyn std::error::Error>> {
 
     // Re-run build if SVGs change
     println!("cargo:rerun-if-changed=assets/icons/svg");
+    // Re-run build if bundled team logos change (for embedding)
+    println!("cargo:rerun-if-changed=assets/teams");
 
     for entry in WalkDir::new(svg_dir).into_iter().filter_map(Result::ok) {
         let path = entry.path();

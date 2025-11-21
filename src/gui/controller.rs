@@ -24,6 +24,7 @@ use crate::stadium_audio::{
     MAX_STADIUM_WINDOW_MS,
 };
 use crate::state::{AppState, MusicEntry, ProcessState};
+use crate::team_assets;
 use crate::team_matcher::TeamMatcher;
 use crate::teams::{Team, TeamDatabase};
 use crate::update_checker::{self, UpdateCheckResult};
@@ -68,6 +69,12 @@ impl GuiController {
     pub fn new() -> Result<Self> {
         let state = Arc::new(Mutex::new(AppState::default()));
         let team_database = TeamDatabase::load().ok();
+
+        if let Some(ref db) = team_database {
+            if let Err(err) = team_assets::ensure_default_team_logos(db) {
+                warn!("[logo] Failed to prepare default team logos: {err:#}");
+            }
+        }
 
         if let Ok(config) = Config::load() {
             apply_config(&state, &config);
