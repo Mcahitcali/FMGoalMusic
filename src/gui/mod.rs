@@ -168,9 +168,26 @@ pub fn run() -> anyhow::Result<()> {
     let controller = GuiController::new()?;
 
     // Initialize global hotkeys (work system-wide, even when app is not focused)
-    let global_hotkeys = GlobalHotkeySystem::new(controller.clone())?;
-    let handler = global_hotkeys.create_handler();
-    start_global_hotkey_listener(handler)?;
+    let global_hotkeys = match GlobalHotkeySystem::new(controller.clone()) {
+        Ok(system) => Some(system),
+        Err(err) => {
+            tracing::error!(
+                "Failed to initialize global hotkeys, continuing without global shortcuts: {:#}",
+                err
+            );
+            None
+        }
+    };
+
+    if let Some(system) = &global_hotkeys {
+        let handler = system.create_handler();
+        if let Err(err) = start_global_hotkey_listener(handler) {
+            tracing::error!(
+                "Failed to start global hotkey listener, continuing without global shortcuts: {:#}",
+                err
+            );
+        }
+    }
 
     let application = Application::new();
 
